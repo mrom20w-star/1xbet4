@@ -313,35 +313,45 @@ const DepositModal: React.FC<{
           </div>
 
           <div className="space-y-2" dir="rtl">
-            <div className="text-[#1b3a53] text-sm font-semibold">أرقام المحفظة المتاحة للتحويل:</div>
-            {method.wallet_value
-              .split('/')
-              .map((num) => num.trim())
-              .filter(Boolean)
-              .map((walletNum, idx) => (
-                <div
-                  key={walletNum}
-                  className="flex items-center justify-between gap-3 bg-white border border-[#c7cfd3] px-3 py-2"
-                >
-                  <span className="text-[#5b7285] text-xs font-medium">
-                    محفظة {idx + 1}
-                  </span>
-                  <span className="text-[#1b3a53] text-base font-bold tabular-nums" dir="ltr">
-                    {walletNum}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(walletNum);
-                      toast.success(`تم نسخ الرقم ${walletNum}`);
-                    }}
-                    className="text-[#6ba24f] p-1"
-                    aria-label={`نسخ ${walletNum}`}
-                  >
-                    <Copy size={19} />
-                  </button>
-                </div>
-              ))}
+            {(() => {
+              const wallets = method.wallet_value
+                .split('/')
+                .map((num) => num.trim())
+                .filter(Boolean);
+              return (
+                <>
+                  <div className="text-[#1b3a53] text-sm font-semibold">
+                    {wallets.length > 1
+                      ? 'أرقام المحفظة المتاحة للتحويل:'
+                      : 'رقم المحفظة المتاح للتحويل:'}
+                  </div>
+                  {wallets.map((walletNum, idx) => (
+                    <div
+                      key={walletNum}
+                      className="flex items-center justify-between gap-3 bg-white border border-[#c7cfd3] px-3 py-2"
+                    >
+                      <span className="text-[#5b7285] text-xs font-medium">
+                        {wallets.length > 1 ? `محفظة ${idx + 1}` : 'رقم التحويل'}
+                      </span>
+                      <span className="text-[#1b3a53] text-base font-bold tabular-nums" dir="ltr">
+                        {walletNum}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(walletNum);
+                          toast.success(`تم نسخ الرقم ${walletNum}`);
+                        }}
+                        className="text-[#6ba24f] p-1"
+                        aria-label={`نسخ ${walletNum}`}
+                      >
+                        <Copy size={19} />
+                      </button>
+                    </div>
+                  ))}
+                </>
+              );
+            })()}
           </div>
 
                   <div className="flex items-start gap-3">

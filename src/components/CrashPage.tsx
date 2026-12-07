@@ -1,179 +1,170 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowRight, History, Plus, User, X } from 'lucide-react';
 import { ref, set } from 'firebase/database';
+import crashPlaneImg from '../assets/images/crash-plane.png';
 import { useApp } from '../context/AppContext';
+import { formatMoney } from '../data/platformData';
+import { generateCrashPoint, generateSimulatedBets, MAX_CRASH_POINT } from '../data/mockRounds';
 import { rtdb } from '../lib/firebase';
-import {
-  HISTORY_ICON_URI,
-  STATS_BETS_ICON_URI,
-  STATS_PROFIT_ICON_URI,
-  STATS_TOTAL_ICON_URI,
-} from '../data/crashAssets';
-import {
-  generateCrashPoint,
-  generateSimulatedBets,
-  INITIAL_HISTORY_ROUNDS,
-  MAX_CRASH_POINT,
-} from '../data/mockRounds';
-import {
-  flightSecForMultiplier,
-  floorMultiplier,
-  MAXBET_GROWTH_K,
-  MAXBET_WAITING_MS,
-  MAXBET_WAITING_SEC,
-  multiplierAtFlightSec,
-} from '../services/maxbetLive';
-import {
-  ActiveSheet,
-  AutoPlayConfig,
-  BetNoticeToast,
-  BetSlotId,
-  BetSlotState,
-  GamePhase,
-  HistoryRound,
-  LiveBetRow,
-  SceneResultBanner,
-} from '../types/crash';
 import { playClickSound, playLoseSound, playWinSound } from '../utils/sound';
 import { sealVault, unsealVault } from '../utils/secureVault';
-import { BetPanel } from './crash/BetPanel';
-import { CrashHeader } from './crash/CrashHeader';
-import { CrashModals } from './crash/CrashModals';
-import { CrashScene } from './crash/CrashScene';
+import { SiteLogo } from './SiteLogo';
 
-const WAITING_DURATION_MS = MAXBET_WAITING_MS;
-const CRASH_PAUSE_MS = 2200;
-const FLIGHT_GROWTH_K = MAXBET_GROWTH_K;
+type CrashPhase = 'betting' | 'flight' | 'crashed';
+
+interface SlotActiveBet {
+  stake: number;
+  autoCashout: number | null;
+  cashedOutAt: number | null;
+  winAmount: number;
+}
+
+interface SimBetDisplay {
+  id: string;
+  userId: string;
+  stake: number;
+  targetCashout: number;
+  cashedOutAt: number | null;
+  winAmount: number;
+  status: 'active' | 'cashed_out' | 'lost';
+}
+
+interface HistoryEntry {
+  id: string;
+  roundNumber: number;
+  crash_multiplier: number;
+}
+
+const PRESET_STAKES = [10, 50, 100, 500, 1000, 5000] as const;
+const WAITING_DURATION_MS = 7000;
+const CRASH_PAUSE_MS = 2600;
+const GROWTH_RATE_PER_MS = 0.000052;
 const GLOBAL_EPOCH_MS = Date.UTC(2026, 10, 15, 0, 0, 0);
 
-const HISTORY_ICON_STYLE: React.CSSProperties = {
-  maskImage: `url("${HISTORY_ICON_URI}")`,
-  WebkitMaskImage: `url("${HISTORY_ICON_URI}")`,
-};
-const STATS_BETS_ICON_STYLE: React.CSSProperties = {
-  maskImage: `url("${STATS_BETS_ICON_URI}")`,
-  WebkitMaskImage: `url("${STATS_BETS_ICON_URI}")`,
-};
-const STATS_TOTAL_ICON_STYLE: React.CSSProperties = {
-  maskImage: `url("${STATS_TOTAL_ICON_URI}")`,
-  WebkitMaskImage: `url("${STATS_TOTAL_ICON_URI}")`,
-};
-const STATS_PROFIT_ICON_STYLE: React.CSSProperties = {
-  maskImage: `url("${STATS_PROFIT_ICON_URI}")`,
-  WebkitMaskImage: `url("${STATS_PROFIT_ICON_URI}")`,
-};
+const PUFF_PARTICLES = [
+  { s: 34, x: -26, y: -20, c: 'rgba(150,120,110,0.85)', d: 0 },
+  { s: 30, x: 20, y: -26, c: 'rgba(170,140,125,0.8)', d: 60 },
+  { s: 26, x: -6, y: -34, c: 'rgba(190,160,140,0.75)', d: 120 },
+  { s: 28, x: 28, y: 6, c: 'rgba(140,110,100,0.8)', d: 90 },
+  { s: 24, x: -30, y: 8, c: 'rgba(160,130,115,0.8)', d: 150 },
+  { s: 22, x: 4, y: 18, c: 'rgba(200,170,90,0.7)', d: 40 },
+  { s: 18, x: 12, y: -6, c: 'rgba(230,190,80,0.8)', d: 0 },
+] as const;
 
-type BetSlotsTuple = [BetSlotState, BetSlotState, BetSlotState];
-const SLOT_IDS: readonly BetSlotId[] = [0, 1, 2];
+function multiplierAtFlightMs(elapsedMs: number): number {
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return 1.0;
+  return Math.max(1, Math.exp(GROWTH_RATE_PER_MS * elapsedMs));
+}
 
-function formatEgpAmount(amount: number): string {
-  const rounded = Number(amount.toFixed(2));
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+function flightMsForMultiplier(mult: number): number {
+  if (!Number.isFinite(mult) || mult <= 1) return 0;
+  return Math.log(mult) / GROWTH_RATE_PER_MS;
+}
+
+function maskAccountLabel(value: string, fallbackSeed?: string | number): string {
+  let digits = String(value ?? '').replace(/\D/g, '');
+  if (!digits && fallbackSeed !== undefined) {
+    const str = String(fallbackSeed);
+    let hash = 0;
+    for (let i = 0; i < str.length; i++) {
+      hash = (hash << 5) - hash + str.charCodeAt(i);
+      hash |= 0;
+    }
+    digits = String(Math.abs(hash) % 100).padStart(2, '0');
+  }
+  return digits ? `${'*'.repeat(9)}${digits.slice(-2)}` : '—';
 }
 
 function syncCrashLiveRtdb(payload: {
   roundNumber: number;
-  phase: GamePhase;
+  phase: CrashPhase;
   crashPoint: number;
   countdownSeconds: number;
   startedAt: number;
 }) {
+  const mappedPhase = payload.phase === 'betting' ? 'waiting' : payload.phase;
   set(ref(rtdb, 'crash_live/current'), {
-    ...payload,
+    roundNumber: payload.roundNumber,
+    phase: mappedPhase,
+    crashPoint: payload.crashPoint,
+    countdownSeconds: payload.countdownSeconds,
+    startedAt: payload.startedAt,
     updatedAt: Date.now(),
   }).catch(() => {});
 }
 
-function createInitialSlot(id: BetSlotId, defaultInput = '20'): BetSlotState {
-  return {
-    id,
-    inputValue: defaultInput,
-    activeBet: null,
-    queuedBet: null,
-    autoConfig: {
-      enabled: false,
-      baseStake: Number(defaultInput) || 20,
-      autoCashout: 2,
-      roundsRemaining: null,
-      onWin: 'continue',
-      onLoss: 'continue',
-    },
-  };
-}
-
-function buildSimulatedForState(
+function buildSimulatedBets(
   roundNumber: number,
-  phase: GamePhase,
-  phaseElapsedMs: number,
+  phase: CrashPhase,
+  liveMult: number,
   crashPoint: number
 ) {
   const sim = generateSimulatedBets(roundNumber);
-  if (phase === 'waiting') {
-    return {
-      rows: sim.rows,
-      baseStats: { count: sim.totalBetsCount, pool: sim.baseTotalPool },
-    };
-  }
-  const liveMult =
-    phase === 'flight'
-      ? floorMultiplier(multiplierAtFlightSec(phaseElapsedMs / 1000))
-      : crashPoint;
-  const rows: LiveBetRow[] = sim.rows.map((row) => {
-    const won = phase === 'flight' ? liveMult >= row.targetCashout : row.targetCashout < crashPoint;
-    if (won) {
+  const rows: SimBetDisplay[] = sim.rows.map((r, idx) => {
+    const cashed =
+      phase === 'flight'
+        ? liveMult >= r.targetCashout
+        : phase === 'crashed'
+          ? r.targetCashout < crashPoint
+          : false;
+
+    if (cashed) {
       return {
-        ...row,
-        cashedOutAt: row.targetCashout,
-        payout: Number((row.stake * row.targetCashout).toFixed(2)),
-        status: 'win',
+        id: r.id,
+        userId: String(100000000 + ((roundNumber * 37 + idx * 19) % 89999999)),
+        stake: r.stake,
+        targetCashout: r.targetCashout,
+        cashedOutAt: r.targetCashout,
+        winAmount: Number((r.stake * r.targetCashout).toFixed(2)),
+        status: 'cashed_out',
       };
     }
-    return phase === 'crashed' ? { ...row, status: 'loss', payout: 0 } : row;
+
+    return {
+      id: r.id,
+      userId: String(100000000 + ((roundNumber * 37 + idx * 19) % 89999999)),
+      stake: r.stake,
+      targetCashout: r.targetCashout,
+      cashedOutAt: null,
+      winAmount: 0,
+      status: phase === 'crashed' ? 'lost' : 'active',
+    };
   });
+
   return {
     rows,
-    baseStats: { count: sim.totalBetsCount, pool: sim.baseTotalPool },
+    totalBetsCount: sim.totalBetsCount,
+    baseTotalPool: sim.baseTotalPool,
   };
 }
 
 function getInitialRoundSeed() {
   const now = Date.now();
-  const cycleMs = 20000;
+  const cycleMs = 24000;
   const sinceEpoch = Math.max(0, now - GLOBAL_EPOCH_MS);
   const roundNumber = 1320 + Math.floor(sinceEpoch / cycleMs);
   const elapsedInCycle = sinceEpoch % cycleMs;
   const crashPoint = generateCrashPoint(roundNumber);
 
-  // Boot cleanly into waiting or current flight depending on position in global cycle
   if (elapsedInCycle < WAITING_DURATION_MS) {
-    const remaining = Math.max(0, WAITING_DURATION_MS - elapsedInCycle);
-    const countdownSeconds = Math.max(
-      1,
-      Math.min(MAXBET_WAITING_SEC, Math.ceil((remaining / WAITING_DURATION_MS) * MAXBET_WAITING_SEC))
-    );
     return {
       roundNumber,
       roundStartedAt: now - elapsedInCycle,
       crashPoint,
-      phase: 'waiting' as GamePhase,
+      phase: 'betting' as CrashPhase,
       phaseElapsedMs: elapsedInCycle,
-      countdownSeconds,
-      crashedMultiplier: 1.0,
-      flightCrashedSec: 0,
     };
   }
 
-  const flightDurationMs = flightSecForMultiplier(Math.max(1.01, crashPoint)) * 1000;
+  const flightDurationMs = flightMsForMultiplier(Math.max(1.01, crashPoint));
   const flightElapsed = elapsedInCycle - WAITING_DURATION_MS;
   if (flightElapsed < flightDurationMs) {
     return {
       roundNumber,
       roundStartedAt: now - elapsedInCycle,
       crashPoint,
-      phase: 'flight' as GamePhase,
+      phase: 'flight' as CrashPhase,
       phaseElapsedMs: flightElapsed,
-      countdownSeconds: MAXBET_WAITING_SEC,
-      crashedMultiplier: 1.0,
-      flightCrashedSec: 0,
     };
   }
 
@@ -181,21 +172,382 @@ function getInitialRoundSeed() {
     roundNumber: roundNumber + 1,
     roundStartedAt: now,
     crashPoint: generateCrashPoint(roundNumber + 1),
-    phase: 'waiting' as GamePhase,
+    phase: 'betting' as CrashPhase,
     phaseElapsedMs: 0,
-    countdownSeconds: MAXBET_WAITING_SEC,
-    crashedMultiplier: 1.0,
-    flightCrashedSec: 0,
   };
 }
+
+interface CountdownSpinnerProps {
+  countdown: number;
+  isWaiting?: boolean;
+  segmentCount?: number;
+  className?: string;
+}
+
+const CountdownSpinner: React.FC<CountdownSpinnerProps> = ({
+  countdown,
+  isWaiting = true,
+  segmentCount = 7,
+  className = '',
+}) => {
+  const [visible, setVisible] = useState(false);
+  const [sizePx, setSizePx] = useState(0);
+  const maxCountdownRef = useRef<number | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isWaiting) return;
+    const raf = requestAnimationFrame(() => setVisible(true));
+    return () => cancelAnimationFrame(raf);
+  }, [isWaiting]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const measure = () => setSizePx(el.clientWidth);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  if (isWaiting && (maxCountdownRef.current === null || countdown > maxCountdownRef.current)) {
+    maxCountdownRef.current = countdown;
+  }
+
+  if (!isWaiting) return null;
+
+  const totalSegs = maxCountdownRef.current ?? countdown;
+  const elapsedSteps = Math.max(0, totalSegs - countdown);
+  const stepAngle = Math.PI / (segmentCount - 1);
+  const radiusPx = sizePx * 0.42;
+  const topAngle = Math.PI / 2;
+  const markerLeft = 50 + (radiusPx / Math.max(1, sizePx)) * 100 * Math.cos(topAngle);
+  const markerTop = 50 + (radiusPx / Math.max(1, sizePx)) * 100 * Math.sin(topAngle);
+
+  return (
+    <div
+      ref={containerRef}
+      className={`pointer-events-none relative ${className}`}
+      style={{
+        width: 'clamp(120px, 34vw, 160px)',
+        height: 'clamp(120px, 34vw, 160px)',
+        opacity: visible ? 1 : 0,
+        transform: `scale(${visible ? 1 : 0.85})`,
+        transition: 'opacity 180ms ease-out, transform 180ms ease-out',
+      }}
+    >
+      {sizePx > 0 &&
+        Array.from({ length: segmentCount }).map((_, idx) => {
+          const angle = Math.PI / 2 + (idx - elapsedSteps) * stepAngle;
+          const passed = angle > (3 * Math.PI) / 2 + 0.001;
+          const upcoming = angle < Math.PI / 2 - 0.001;
+          if (upcoming) return null;
+          const leftPct = 50 + (radiusPx / sizePx) * 100 * Math.cos(angle);
+          const topPct = 50 + (radiusPx / sizePx) * 100 * Math.sin(angle);
+          return (
+            <span
+              key={idx}
+              className="absolute rounded-full bg-white"
+              style={{
+                left: `${leftPct}%`,
+                top: `${topPct}%`,
+                width: Math.max(14, sizePx * 0.1),
+                height: Math.max(5, sizePx * 0.035),
+                transform: `translate(-50%, -50%) translateY(${passed ? 14 : 0}px)`,
+                opacity: passed ? 0 : 1,
+                transition:
+                  'left 320ms ease-in-out, top 320ms ease-in-out, transform 320ms ease-out, opacity 320ms ease-out',
+                boxShadow: '0 0 4px rgba(255,255,255,0.35)',
+              }}
+            />
+          );
+        })}
+
+      {sizePx > 0 && countdown > 0 && (
+        <span
+          className="absolute rounded-full bg-orange-500 crash-marker-shake"
+          style={{
+            left: `${markerLeft}%`,
+            top: `${markerTop}%`,
+            width: Math.max(16, sizePx * 0.11),
+            height: Math.max(6, sizePx * 0.04),
+            transform: 'translate(-50%, -50%)',
+            boxShadow: '0 0 10px rgba(249,115,22,0.85)',
+          }}
+        />
+      )}
+
+      <span
+        key={countdown}
+        className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 font-sans font-bold leading-none text-white"
+        style={{
+          fontSize: 'clamp(34px, 9vw, 52px)',
+          animation: 'crashSpinnerNumIn 180ms ease-out',
+        }}
+      >
+        {countdown}
+      </span>
+    </div>
+  );
+};
+
+interface BetCardProps {
+  canBet: boolean;
+  canCashout: boolean;
+  myBet: SlotActiveBet | null;
+  displayMult: number;
+  minBet: number;
+  maxBet: number;
+  balance: number;
+  minDeposit: number;
+  onPlace: (amount: number, autoCashout: number | null) => boolean;
+  onCashOut: () => void;
+  onNotifyError: (msg: string) => void;
+}
+
+const BetCard: React.FC<BetCardProps> = ({
+  canBet,
+  canCashout,
+  myBet,
+  displayMult,
+  minBet,
+  maxBet,
+  balance,
+  minDeposit,
+  onPlace,
+  onCashOut,
+  onNotifyError,
+}) => {
+  const [stakeStr, setStakeStr] = useState('10');
+  const [autoBet, setAutoBet] = useState(false);
+  const [autoCashoutChecked, setAutoCashoutChecked] = useState(false);
+  const [autoCashoutStr, setAutoCashoutStr] = useState('2.00');
+  const [queuedNextStake, setQueuedNextStake] = useState<number | null>(null);
+  const autoPlacedThisRoundRef = useRef(false);
+
+  const getAutoCashoutVal = useCallback((): number | null => {
+    if (!autoCashoutChecked || !autoCashoutStr) return null;
+    const parsed = parseFloat(autoCashoutStr);
+    return Number.isFinite(parsed) && parsed >= 1.01 ? Number(parsed.toFixed(2)) : null;
+  }, [autoCashoutChecked, autoCashoutStr]);
+
+  // Execute queued bet as soon as betting opens
+  useEffect(() => {
+    if (canBet && queuedNextStake !== null) {
+      const amount = queuedNextStake;
+      setQueuedNextStake(null);
+      onPlace(amount, getAutoCashoutVal());
+    }
+  }, [canBet, queuedNextStake, getAutoCashoutVal, onPlace]);
+
+  // Execute auto-bet once per betting window
+  useEffect(() => {
+    if (!canBet) {
+      autoPlacedThisRoundRef.current = false;
+      return;
+    }
+    if (!autoBet || myBet || autoPlacedThisRoundRef.current) return;
+    const parsed = parseFloat(stakeStr);
+    if (!Number.isFinite(parsed) || parsed < minBet || parsed > maxBet || parsed > balance) {
+      return;
+    }
+    autoPlacedThisRoundRef.current = true;
+    onPlace(parsed, getAutoCashoutVal());
+  }, [autoBet, canBet, myBet, stakeStr, minBet, maxBet, balance, getAutoCashoutVal, onPlace]);
+
+  const validateAndParse = (): number | null => {
+    if (balance <= 0) {
+      onNotifyError(`رصيدك صفر! يرجى الإيداع أولاً (أقل إيداع ${minDeposit} ج.م)`);
+      return null;
+    }
+    const parsed = parseFloat(stakeStr);
+    if (!Number.isFinite(parsed) || parsed < minBet || parsed > maxBet) {
+      onNotifyError(`الرهان من ${minBet} إلى ${maxBet} ج.م`);
+      return null;
+    }
+    if (parsed > balance) {
+      onNotifyError('الرصيد غير كافٍ — يرجى الإيداع أولاً');
+      return null;
+    }
+    return Number(parsed.toFixed(2));
+  };
+
+  const isNextRoundMode = !canBet && !canCashout && !myBet;
+
+  return (
+    <div
+      className={`rounded-md bg-[var(--crash-surface)] p-2.5 border ${
+        myBet ? 'border-[#43e55b]/25' : 'border-white/5'
+      }`}
+    >
+      <div className="flex gap-2">
+        <div className="relative flex-1">
+          <input
+            type="number"
+            inputMode="decimal"
+            value={stakeStr}
+            onChange={(e) => setStakeStr(e.target.value)}
+            min={minBet}
+            className="h-10 w-full rounded-[4px] bg-white px-3 pr-9 text-[17px] font-bold text-[#14162a] outline-none disabled:opacity-60"
+          />
+          <button
+            type="button"
+            onClick={() => setStakeStr('')}
+            className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400"
+            aria-label="مسح"
+          >
+            <X size={18} strokeWidth={2.5} />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            playClickSound();
+            setAutoBet((prev) => !prev);
+          }}
+          className={`w-32 rounded-[4px] px-1 text-[10px] font-black uppercase leading-none tracking-tight ${
+            autoBet
+              ? 'bg-[#ff6a00] text-white'
+              : 'border border-[#ff6a00] text-[#ff6a00] bg-transparent'
+          }`}
+        >
+          {autoBet ? (
+            <>
+              اللعب التلقائي
+              <br />
+              مفعّل
+            </>
+          ) : (
+            <>
+              تفعيل
+              <br />
+              اللعب التلقائي
+            </>
+          )}
+        </button>
+      </div>
+
+      <div className="mt-2 flex gap-2">
+        <div className="grid flex-1 grid-cols-3 gap-1.5">
+          {PRESET_STAKES.map((amt) => (
+            <button
+              key={amt}
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setStakeStr(String(amt));
+              }}
+              className="rounded-[4px] bg-[#26293c] py-2 text-[12px] font-bold text-white transition-colors hover:bg-[#2d304a]"
+            >
+              {amt}
+            </button>
+          ))}
+        </div>
+
+        {canCashout && myBet ? (
+          <button
+            type="button"
+            onClick={onCashOut}
+            className="flex w-32 flex-col items-center justify-center rounded-[6px] bg-[#43e55b] text-[#0d0e1b] text-[15px] font-black leading-tight shadow-[0_4px_0_0_#2d9d3e] transition-all active:translate-y-1 active:shadow-none disabled:opacity-60"
+          >
+            <span className="text-[10px] font-bold opacity-70">تحصيل الأرباح</span>
+            <span>{(myBet.stake * displayMult).toFixed(2)}</span>
+          </button>
+        ) : isNextRoundMode ? (
+          <button
+            type="button"
+            onClick={() => {
+              if (queuedNextStake !== null) {
+                playClickSound();
+                setQueuedNextStake(null);
+                return;
+              }
+              const valid = validateAndParse();
+              if (valid !== null) {
+                playClickSound();
+                setQueuedNextStake(valid);
+              }
+            }}
+            className={`flex w-32 flex-col items-center justify-center rounded-[6px] px-2 text-center text-[12px] font-black leading-tight transition-all active:translate-y-1 active:shadow-none ${
+              queuedNextStake === null
+                ? 'bg-[#ff6a00] text-white shadow-[0_4px_0_0_#b34b00]'
+                : 'bg-[#26293c] text-[#ff6a00] border border-[#ff6a00]'
+            }`}
+          >
+            {queuedNextStake === null ? (
+              <>
+                رهان الجولة
+                <br />
+                التالية
+              </>
+            ) : (
+              <>
+                إلغاء
+                <br />
+                الحجز
+              </>
+            )}
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={!canBet}
+            onClick={() => {
+              const valid = validateAndParse();
+              if (valid !== null) {
+                onPlace(valid, getAutoCashoutVal());
+              }
+            }}
+            className="flex w-32 flex-col items-center justify-center rounded-[6px] bg-[#ff6a00] px-2 text-center text-[14px] font-black leading-tight text-white shadow-[0_4px_0_0_#b34b00] transition-all active:translate-y-1 active:shadow-none disabled:opacity-50 disabled:shadow-none"
+          >
+            {myBet ? (
+              'تم الرهان'
+            ) : (
+              <>
+                وضع
+                <br />
+                رهان
+              </>
+            )}
+          </button>
+        )}
+      </div>
+
+      <div className="mt-2 flex items-center justify-between gap-3">
+        <label className="flex items-center gap-2 text-[11px] font-semibold text-white/60">
+          <input
+            type="checkbox"
+            checked={autoCashoutChecked}
+            onChange={(e) => setAutoCashoutChecked(e.target.checked)}
+            className="h-4 w-4 accent-[#ff6a00]"
+          />
+          تحصيل تلقائي
+        </label>
+
+        <div className="flex items-center gap-2">
+          <input
+            type="number"
+            step="0.01"
+            min="1.01"
+            value={autoCashoutStr}
+            onChange={(e) => setAutoCashoutStr(e.target.value)}
+            disabled={!autoCashoutChecked}
+            className="h-8 w-20 rounded-[4px] bg-[#26293c] px-2 text-center text-[13px] font-bold text-white outline-none disabled:opacity-50"
+          />
+          <span className="text-[13px] font-bold text-white/60">x</span>
+        </div>
+      </div>
+    </div>
+  );
+};
 
 export const CrashPage: React.FC = () => {
   const {
     user,
     settings,
-    showPredictions,
-    notifications,
-    markAllNotificationsRead,
     clearCrashNextPoint,
     navigate,
     adjustBalance,
@@ -205,6 +557,7 @@ export const CrashPage: React.FC = () => {
   const balance = user?.balance ?? 0;
   const minBet = Math.max(1, settings.minBet || 10);
   const maxBet = Math.max(minBet, settings.maxBet || 5000);
+  const minDeposit = settings.minDeposit || 50;
   const historyStorageKey = `ziko_5fa27_crash_history_${user?.account_number ?? 'guest'}`;
 
   const bootRef = useRef<{
@@ -220,83 +573,72 @@ export const CrashPage: React.FC = () => {
 
   const init = bootRef.current.seed;
   const initPhaseStartPerf = bootRef.current.perfNow - init.phaseElapsedMs;
-  const initSim = buildSimulatedForState(
-    init.roundNumber,
-    init.phase,
-    init.phaseElapsedMs,
-    init.crashPoint
-  );
+  const initMult =
+    init.phase === 'flight'
+      ? Math.min(multiplierAtFlightMs(init.phaseElapsedMs), init.crashPoint)
+      : 1.0;
+  const initSim = buildSimulatedBets(init.roundNumber, init.phase, initMult, init.crashPoint);
 
-  const [phase, setPhase] = useState<GamePhase>(init.phase);
-  const [countdownSeconds, setCountdownSeconds] = useState<number>(init.countdownSeconds);
-  const [waitStartTime, setWaitStartTime] = useState<number>(initPhaseStartPerf);
-  const [flightStartTime, setFlightStartTime] = useState<number>(initPhaseStartPerf);
-  const [crashStartTime, setCrashStartTime] = useState<number>(initPhaseStartPerf);
-  const [crashedMultiplier, setCrashedMultiplier] = useState<number>(init.crashedMultiplier);
-  const [flightCrashedSec, setFlightCrashedSec] = useState<number>(init.flightCrashedSec);
   const [roundNumber, setRoundNumber] = useState<number>(init.roundNumber);
-  const [nextCrashPreview, setNextCrashPreview] = useState<number>(init.crashPoint);
+  const [phase, setPhase] = useState<CrashPhase>(init.phase);
+  const [crashPoint, setCrashPoint] = useState<number>(init.crashPoint);
+  const [crashedMultiplier, setCrashedMultiplier] = useState<number>(init.crashPoint);
+  const [countdownMs, setCountdownMs] = useState<number>(
+    init.phase === 'betting' ? Math.max(0, WAITING_DURATION_MS - init.phaseElapsedMs) : 0
+  );
+  const [liveMult, setLiveMult] = useState<number>(initMult);
+  const [flightProgressMs, setFlightProgressMs] = useState<number>(
+    init.phase === 'flight' ? init.phaseElapsedMs : 0
+  );
+  const [showHistory, setShowHistory] = useState<boolean>(false);
 
-  const defaultStakeStr = String(Math.max(20, minBet));
-  const [slots, setSlots] = useState<BetSlotsTuple>(() => [
-    createInitialSlot(0, defaultStakeStr),
-    createInitialSlot(1, defaultStakeStr),
-    createInitialSlot(2, defaultStakeStr),
+  const [slotBets, setSlotBets] = useState<[SlotActiveBet | null, SlotActiveBet | null]>([
+    null,
+    null,
   ]);
-  const [showThirdSlot, setShowThirdSlot] = useState<boolean>(false);
-  const [simulatedRows, setSimulatedRows] = useState<LiveBetRow[]>(initSim.rows);
-  const [baseStats, setBaseStats] = useState<{ count: number; pool: number }>(initSim.baseStats);
-  const [historyRounds, setHistoryRounds] = useState<HistoryRound[]>(() => {
+  const [simBets, setSimBets] = useState<SimBetDisplay[]>(initSim.rows);
+  const [simStats, setSimStats] = useState<{ count: number; basePool: number }>({
+    count: initSim.totalBetsCount,
+    basePool: initSim.baseTotalPool,
+  });
+
+  const [historyRounds, setHistoryRounds] = useState<HistoryEntry[]>(() => {
     try {
       const raw = sessionStorage.getItem(historyStorageKey);
       if (raw) {
-        const parsed = unsealVault<HistoryRound[]>(raw);
-        if (Array.isArray(parsed)) return parsed;
+        const parsed = unsealVault<HistoryEntry[]>(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
         sessionStorage.removeItem(historyStorageKey);
       }
     } catch {
       // Ignore storage errors
     }
-    return INITIAL_HISTORY_ROUNDS;
+    return Array.from({ length: 14 }, (_, idx) => {
+      const rn = init.roundNumber - 1 - idx;
+      return {
+        id: `seed-${rn}`,
+        roundNumber: rn,
+        crash_multiplier: generateCrashPoint(rn),
+      };
+    });
   });
-  const [activeSheet, setActiveSheet] = useState<ActiveSheet>(null);
-  const [betNotice, setBetNotice] = useState<BetNoticeToast | null>(null);
-  const [resultBanner, setResultBanner] = useState<SceneResultBanner | null>(null);
-  const [pendingCashouts, setPendingCashouts] = useState<[boolean, boolean, boolean]>([
-    false,
-    false,
-    false,
-  ]);
 
-  const visibleSlotIds: BetSlotId[] = showThirdSlot ? [0, 1, 2] : [0, 1];
-
-  const balanceRef = useRef(balance);
-  balanceRef.current = balance;
-  const phaseRef = useRef(phase);
+  const phaseRef = useRef<CrashPhase>(phase);
   phaseRef.current = phase;
-  const slotsRef = useRef(slots);
-  slotsRef.current = slots;
-  const roundNumberRef = useRef(roundNumber);
+  const roundNumberRef = useRef<number>(roundNumber);
   roundNumberRef.current = roundNumber;
   const crashPointRef = useRef<number>(init.crashPoint);
-  const roundStartedAtRef = useRef<number>(init.roundStartedAt);
   const phaseStartRef = useRef<number>(initPhaseStartPerf);
-  const toastCounterRef = useRef<number>(1);
-  const lastSettledCrashRoundRef = useRef<number>(-1);
+  const roundStartedAtRef = useRef<number>(init.roundStartedAt);
+  const slotBetsRef = useRef<[SlotActiveBet | null, SlotActiveBet | null]>(slotBets);
+  slotBetsRef.current = slotBets;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  const clearCrashNextPointRef = useRef(clearCrashNextPoint);
-  clearCrashNextPointRef.current = clearCrashNextPoint;
   const adjustBalanceRef = useRef(adjustBalance);
   adjustBalanceRef.current = adjustBalance;
-
-  const pendingCashoutDataRef = useRef<
-    [
-      { mult: number; roundId: number; timerId: number } | null,
-      { mult: number; roundId: number; timerId: number } | null,
-      { mult: number; roundId: number; timerId: number } | null
-    ]
-  >([null, null, null]);
+  const clearCrashNextPointRef = useRef(clearCrashNextPoint);
+  clearCrashNextPointRef.current = clearCrashNextPoint;
+  const lastSettledRoundRef = useRef<number>(-1);
 
   useEffect(() => {
     try {
@@ -307,304 +649,52 @@ export const CrashPage: React.FC = () => {
   }, [historyRounds, historyStorageKey]);
 
   useEffect(() => {
+    const forced = settings.crashNextPoint;
+    if (phase === 'betting' && forced && forced >= 1.0) {
+      const safeForced = Number(Math.min(MAX_CRASH_POINT, forced).toFixed(2));
+      crashPointRef.current = safeForced;
+      setCrashPoint(safeForced);
+    }
+  }, [phase, settings.crashNextPoint]);
+
+  useEffect(() => {
     syncCrashLiveRtdb({
       roundNumber: init.roundNumber,
       phase: init.phase,
       crashPoint: init.crashPoint,
-      countdownSeconds: init.countdownSeconds,
+      countdownSeconds: Math.max(1, Math.ceil((WAITING_DURATION_MS - init.phaseElapsedMs) / 1000)),
       startedAt: init.roundStartedAt,
     });
-  }, [init.roundNumber, init.phase, init.crashPoint, init.countdownSeconds, init.roundStartedAt]);
+  }, [init.roundNumber, init.phase, init.crashPoint, init.phaseElapsedMs, init.roundStartedAt]);
 
-  // Clean up timers and refund any unstarted queued bets when leaving Crash
-  useEffect(() => {
-    return () => {
-      let refund = 0;
-      for (const idx of SLOT_IDS) {
-        const lock = pendingCashoutDataRef.current[idx];
-        if (lock) {
-          window.clearTimeout(lock.timerId);
-          pendingCashoutDataRef.current[idx] = null;
-        }
-        const q = slotsRef.current[idx].queuedBet;
-        if (q !== null && q > 0) {
-          refund += q;
-        }
-      }
-      if (refund > 0) {
-        adjustBalanceRef.current(refund);
-      }
-    };
-  }, []);
+  const cashOutSlot = useCallback(
+    (slotIdx: 0 | 1, atMultiplier: number) => {
+      const current = slotBetsRef.current[slotIdx];
+      if (!current || current.cashedOutAt !== null) return;
 
-  const showNotice = useCallback((type: 'success' | 'error', text: string) => {
-    const id = ++toastCounterRef.current;
-    setBetNotice({ id, type, text });
-    window.setTimeout(() => {
-      setBetNotice((curr) => (curr?.id === id ? null : curr));
-    }, 2200);
-  }, []);
-
-  const showBanner = useCallback((type: 'win' | 'loss', text: string) => {
-    const id = ++toastCounterRef.current;
-    setResultBanner({ id, type, text });
-    window.setTimeout(() => {
-      setResultBanner((curr) => (curr?.id === id ? null : curr));
-    }, 2400);
-  }, []);
-
-  const settleCashout = useCallback(
-    (slotId: BetSlotId, atMultiplier: number) => {
-      const targetSlot = slotsRef.current[slotId];
-      if (!targetSlot.activeBet || targetSlot.activeBet.cashedOutAt !== null) {
-        return;
-      }
       const cappedMult = Number(Math.min(MAX_CRASH_POINT, Math.max(1, atMultiplier)).toFixed(2));
-      const payout = Number((targetSlot.activeBet.stake * cappedMult).toFixed(2));
+      const winAmount = Number((current.stake * cappedMult).toFixed(2));
 
-      setSlots((prev) => {
-        const next: BetSlotsTuple = [prev[0], prev[1], prev[2]];
-        const curr = next[slotId];
-        if (!curr.activeBet || curr.activeBet.cashedOutAt !== null) return prev;
-        next[slotId] = {
+      setSlotBets((prev) => {
+        const next: [SlotActiveBet | null, SlotActiveBet | null] = [prev[0], prev[1]];
+        const curr = next[slotIdx];
+        if (!curr || curr.cashedOutAt !== null) return prev;
+        next[slotIdx] = {
           ...curr,
-          activeBet: {
-            ...curr.activeBet,
-            cashedOutAt: cappedMult,
-            payout,
-          },
+          cashedOutAt: cappedMult,
+          winAmount,
         };
         return next;
       });
 
-      adjustBalanceRef.current(payout);
+      adjustBalanceRef.current(winAmount);
       playWinSound();
-      showBanner('win', `لقد فزت: EGP ${formatEgpAmount(payout)}`);
+      toast.success(`تم تحصيل ${formatMoney(winAmount)} ج.م (x${cappedMult.toFixed(2)})`);
     },
-    [showBanner]
+    [toast]
   );
 
-  const triggerCrashState = useCallback(
-    (crashTarget: number, targetRoundId: number, suppressBanner = false) => {
-      if (lastSettledCrashRoundRef.current === targetRoundId) return;
-      lastSettledCrashRoundRef.current = targetRoundId;
-
-      const safeCrash = Number(Math.min(MAX_CRASH_POINT, Math.max(1, crashTarget)).toFixed(2));
-      const crashSec = flightSecForMultiplier(safeCrash);
-      const nowPerf = performance.now();
-
-      crashPointRef.current = safeCrash;
-      phaseStartRef.current = nowPerf;
-      phaseRef.current = 'crashed';
-      setCrashStartTime(suppressBanner ? nowPerf - 99000 : nowPerf);
-      setFlightCrashedSec(crashSec);
-      setCrashedMultiplier(safeCrash);
-      setPhase('crashed');
-      syncCrashLiveRtdb({
-        roundNumber: targetRoundId,
-        phase: 'crashed',
-        crashPoint: safeCrash,
-        countdownSeconds: 0,
-        startedAt: roundStartedAtRef.current,
-      });
-
-      setSimulatedRows((prev) =>
-        prev.map((row) =>
-          row.cashedOutAt !== null
-            ? row
-            : row.targetCashout < safeCrash
-            ? {
-                ...row,
-                cashedOutAt: row.targetCashout,
-                payout: Number((row.stake * row.targetCashout).toFixed(2)),
-                status: 'win',
-              }
-            : { ...row, status: 'loss', payout: 0 }
-        )
-      );
-
-      let extraPayout = 0;
-      const resolvedSlots: BetSlotsTuple = [
-        slotsRef.current[0],
-        slotsRef.current[1],
-        slotsRef.current[2],
-      ];
-      let clearedAnyPending = false;
-      for (const idx of SLOT_IDS) {
-        const pendingLock = pendingCashoutDataRef.current[idx];
-        if (pendingLock) {
-          window.clearTimeout(pendingLock.timerId);
-          pendingCashoutDataRef.current[idx] = null;
-          clearedAnyPending = true;
-        }
-        const s = resolvedSlots[idx];
-        if (
-          pendingLock &&
-          pendingLock.roundId === targetRoundId &&
-          s.activeBet &&
-          s.activeBet.cashedOutAt === null
-        ) {
-          const lockedPay = Number((s.activeBet.stake * pendingLock.mult).toFixed(2));
-          extraPayout += lockedPay;
-          resolvedSlots[idx] = {
-            ...s,
-            activeBet: {
-              ...s.activeBet,
-              cashedOutAt: pendingLock.mult,
-              payout: lockedPay,
-            },
-          };
-          continue;
-        }
-
-        if (
-          s.activeBet &&
-          s.activeBet.cashedOutAt === null &&
-          s.autoConfig.enabled &&
-          s.autoConfig.autoCashout < safeCrash
-        ) {
-          const autoPay = Number((s.activeBet.stake * s.autoConfig.autoCashout).toFixed(2));
-          extraPayout += autoPay;
-          resolvedSlots[idx] = {
-            ...s,
-            activeBet: {
-              ...s.activeBet,
-              cashedOutAt: s.autoConfig.autoCashout,
-              payout: autoPay,
-            },
-          };
-        }
-      }
-
-      if (clearedAnyPending) {
-        setPendingCashouts([false, false, false]);
-      }
-      if (extraPayout > 0) {
-        slotsRef.current = resolvedSlots;
-        setSlots(resolvedSlots);
-        adjustBalanceRef.current(extraPayout);
-        playWinSound();
-        if (!suppressBanner) {
-          showBanner('win', `لقد فزت: EGP ${formatEgpAmount(extraPayout)}`);
-        }
-      }
-
-      let roundStake = 0;
-      let roundPayout = 0;
-      let bestCashout: number | null = null;
-      let hadLoss = false;
-
-      resolvedSlots.forEach((slot) => {
-        if (slot.activeBet) {
-          roundStake += slot.activeBet.stake;
-          if (slot.activeBet.cashedOutAt !== null) {
-            roundPayout += slot.activeBet.payout;
-            bestCashout =
-              bestCashout === null
-                ? slot.activeBet.cashedOutAt
-                : Math.max(bestCashout, slot.activeBet.cashedOutAt);
-          } else {
-            hadLoss = true;
-          }
-        }
-      });
-
-      if (roundStake > 0) {
-        setHistoryRounds((prev) => {
-          if (prev.some((h) => h.roundNumber === targetRoundId)) return prev;
-          const newHistory: HistoryRound = {
-            id: `r-${targetRoundId}-${Date.now()}`,
-            roundNumber: targetRoundId,
-            crashPoint: safeCrash,
-            stake: Number(roundStake.toFixed(2)),
-            cashoutAt: bestCashout,
-            payout: Number(roundPayout.toFixed(2)),
-            timestamp: 'الآن',
-          };
-          return [newHistory, ...prev.slice(0, 29)];
-        });
-
-        if (!suppressBanner && hadLoss && roundPayout === 0) {
-          playLoseSound();
-          showBanner('loss', 'سيحالفك الحظ في المرة القادمة');
-        }
-      }
-    },
-    [showBanner]
-  );
-
-  const promoteSlotsForNextRound = useCallback(
-    (nextRoundId: number) => {
-      const prevSlots = slotsRef.current;
-      let deductedTotal = 0;
-      const updatedSlots: BetSlotsTuple = [prevSlots[0], prevSlots[1], prevSlots[2]];
-
-      for (const idx of SLOT_IDS) {
-        const s = prevSlots[idx];
-        const wonPrev = s.activeBet !== null && s.activeBet.cashedOutAt !== null;
-        const lostPrev = s.activeBet !== null && s.activeBet.cashedOutAt === null;
-
-        const nextAuto = { ...s.autoConfig };
-        if (nextAuto.enabled && s.activeBet !== null) {
-          if (wonPrev && nextAuto.onWin === 'stop') {
-            nextAuto.enabled = false;
-          } else if (lostPrev && nextAuto.onLoss === 'stop') {
-            nextAuto.enabled = false;
-          } else if (nextAuto.roundsRemaining !== null) {
-            const left = nextAuto.roundsRemaining - 1;
-            if (left <= 0) {
-              nextAuto.enabled = false;
-              nextAuto.roundsRemaining = null;
-            } else {
-              nextAuto.roundsRemaining = left;
-            }
-          }
-        }
-
-        let nextActiveBet: BetSlotState['activeBet'] = null;
-        if (s.queuedBet !== null) {
-          nextActiveBet = {
-            stake: s.queuedBet,
-            cashedOutAt: null,
-            payout: 0,
-          };
-        } else if (nextAuto.enabled) {
-          const available = balanceRef.current - deductedTotal;
-          if (available >= nextAuto.baseStake && available > 0) {
-            deductedTotal += nextAuto.baseStake;
-            nextActiveBet = {
-              stake: nextAuto.baseStake,
-              cashedOutAt: null,
-              payout: 0,
-            };
-          } else {
-            nextAuto.enabled = false;
-            showNotice('error', 'الرصيد غير كافٍ لإكمال التشغيل التلقائي');
-          }
-        }
-
-        updatedSlots[idx] = {
-          ...s,
-          activeBet: nextActiveBet,
-          queuedBet: null,
-          autoConfig: nextAuto,
-        };
-      }
-
-      if (deductedTotal > 0) {
-        adjustBalanceRef.current(-deductedTotal);
-      }
-      slotsRef.current = updatedSlots;
-      setSlots(updatedSlots);
-
-      const sim = generateSimulatedBets(nextRoundId);
-      setSimulatedRows(sim.rows);
-      setBaseStats({ count: sim.totalBetsCount, pool: sim.baseTotalPool });
-    },
-    [showNotice]
-  );
-
-  // Main game loop
+  // Main 60fps loop
   useEffect(() => {
     let rafId = 0;
 
@@ -612,31 +702,25 @@ export const CrashPage: React.FC = () => {
       const elapsed = now - phaseStartRef.current;
       const currentPhase = phaseRef.current;
 
-      if (currentPhase === 'waiting') {
-        const remainingMs = Math.max(0, WAITING_DURATION_MS - elapsed);
-        const sec = Math.max(
-          1,
-          Math.min(
-            MAXBET_WAITING_SEC,
-            Math.ceil((remainingMs / WAITING_DURATION_MS) * MAXBET_WAITING_SEC)
-          )
-        );
-        setCountdownSeconds((prev) => (prev !== sec ? sec : prev));
+      if (currentPhase === 'betting') {
+        const remaining = Math.max(0, WAITING_DURATION_MS - elapsed);
+        setCountdownMs(remaining);
 
         if (elapsed >= WAITING_DURATION_MS) {
           const forced = settingsRef.current.crashNextPoint;
           if (forced && forced >= 1.0) {
-            crashPointRef.current = Number(Math.min(MAX_CRASH_POINT, forced).toFixed(2));
+            const safeForced = Number(Math.min(MAX_CRASH_POINT, forced).toFixed(2));
+            crashPointRef.current = safeForced;
+            setCrashPoint(safeForced);
             clearCrashNextPointRef.current();
-          } else if (!Number.isFinite(crashPointRef.current)) {
-            crashPointRef.current = generateCrashPoint(roundNumberRef.current);
           }
-          setNextCrashPreview(crashPointRef.current);
 
           phaseStartRef.current = now;
           phaseRef.current = 'flight';
-          setFlightStartTime(now);
           setPhase('flight');
+          setLiveMult(1.0);
+          setFlightProgressMs(0);
+
           syncCrashLiveRtdb({
             roundNumber: roundNumberRef.current,
             phase: 'flight',
@@ -646,41 +730,104 @@ export const CrashPage: React.FC = () => {
           });
         }
       } else if (currentPhase === 'flight') {
-        const sec = Math.max(0, elapsed / 1000);
-        const nextMult = floorMultiplier(multiplierAtFlightSec(sec));
-        const crashTarget = crashPointRef.current;
+        const targetCp = crashPointRef.current;
+        const rawMult = multiplierAtFlightMs(elapsed);
 
-        if ((Number.isFinite(crashTarget) && nextMult >= crashTarget) || nextMult >= MAX_CRASH_POINT) {
-          const targetCp = Number.isFinite(crashTarget)
-            ? Math.min(MAX_CRASH_POINT, crashTarget)
-            : MAX_CRASH_POINT;
-          triggerCrashState(targetCp, roundNumberRef.current, false);
+        if (rawMult >= targetCp || rawMult >= MAX_CRASH_POINT) {
+          const finalCrash = Number(Math.min(MAX_CRASH_POINT, targetCp).toFixed(2));
+          if (lastSettledRoundRef.current !== roundNumberRef.current) {
+            lastSettledRoundRef.current = roundNumberRef.current;
+
+            phaseStartRef.current = now;
+            phaseRef.current = 'crashed';
+            setPhase('crashed');
+            setLiveMult(finalCrash);
+            setCrashedMultiplier(finalCrash);
+            setFlightProgressMs(elapsed);
+
+            syncCrashLiveRtdb({
+              roundNumber: roundNumberRef.current,
+              phase: 'crashed',
+              crashPoint: finalCrash,
+              countdownSeconds: 0,
+              startedAt: roundStartedAtRef.current,
+            });
+
+            setSimBets((prev) =>
+              prev.map((row) => {
+                if (row.cashedOutAt !== null) return row;
+                if (row.targetCashout < finalCrash) {
+                  return {
+                    ...row,
+                    cashedOutAt: row.targetCashout,
+                    winAmount: Number((row.stake * row.targetCashout).toFixed(2)),
+                    status: 'cashed_out',
+                  };
+                }
+                return { ...row, status: 'lost', winAmount: 0 };
+              })
+            );
+
+            // Settle any pending auto-cashout below crashPoint or mark lost
+            const activeSlots = slotBetsRef.current;
+            let hadUnsettledLoss = false;
+            ([0, 1] as const).forEach((idx) => {
+              const bet = activeSlots[idx];
+              if (bet && bet.cashedOutAt === null) {
+                if (bet.autoCashout !== null && bet.autoCashout < finalCrash) {
+                  cashOutSlot(idx, bet.autoCashout);
+                } else {
+                  hadUnsettledLoss = true;
+                }
+              }
+            });
+            if (hadUnsettledLoss) {
+              playLoseSound();
+            }
+
+            const finishedRound = roundNumberRef.current;
+            setHistoryRounds((prev) => {
+              if (prev.some((h) => h.roundNumber === finishedRound)) return prev;
+              return [
+                {
+                  id: `r-${finishedRound}-${Date.now()}`,
+                  roundNumber: finishedRound,
+                  crash_multiplier: finalCrash,
+                },
+                ...prev.slice(0, 29),
+              ];
+            });
+          }
         } else {
-          setSimulatedRows((prev) => {
+          setLiveMult(rawMult);
+          setFlightProgressMs(elapsed);
+
+          setSimBets((prev) => {
             let changed = false;
-            const mapped = prev.map((row) => {
-              if (row.cashedOutAt === null && nextMult >= row.targetCashout) {
+            const next = prev.map((row) => {
+              if (row.cashedOutAt === null && rawMult >= row.targetCashout) {
                 changed = true;
                 return {
                   ...row,
                   cashedOutAt: row.targetCashout,
-                  payout: Number((row.stake * row.targetCashout).toFixed(2)),
-                  status: 'win' as const,
+                  winAmount: Number((row.stake * row.targetCashout).toFixed(2)),
+                  status: 'cashed_out' as const,
                 };
               }
               return row;
             });
-            return changed ? mapped : prev;
+            return changed ? next : prev;
           });
 
-          slotsRef.current.forEach((slot) => {
+          ([0, 1] as const).forEach((idx) => {
+            const bet = slotBetsRef.current[idx];
             if (
-              slot.activeBet &&
-              slot.activeBet.cashedOutAt === null &&
-              slot.autoConfig.enabled &&
-              nextMult >= slot.autoConfig.autoCashout
+              bet &&
+              bet.cashedOutAt === null &&
+              bet.autoCashout !== null &&
+              rawMult >= bet.autoCashout
             ) {
-              settleCashout(slot.id, slot.autoConfig.autoCashout);
+              cashOutSlot(idx, bet.autoCashout);
             }
           });
         }
@@ -690,30 +837,34 @@ export const CrashPage: React.FC = () => {
           roundNumberRef.current = nextRound;
           setRoundNumber(nextRound);
 
-          promoteSlotsForNextRound(nextRound);
-
           const forced = settingsRef.current.crashNextPoint;
+          let nextCp = generateCrashPoint(nextRound);
           if (forced && forced >= 1.0) {
-            crashPointRef.current = Number(Math.min(MAX_CRASH_POINT, forced).toFixed(2));
+            nextCp = Number(Math.min(MAX_CRASH_POINT, forced).toFixed(2));
             clearCrashNextPointRef.current();
-          } else {
-            crashPointRef.current = generateCrashPoint(nextRound);
           }
-          setNextCrashPreview(crashPointRef.current);
 
+          crashPointRef.current = nextCp;
+          setCrashPoint(nextCp);
+          setCrashedMultiplier(nextCp);
           roundStartedAtRef.current = Date.now();
           phaseStartRef.current = now;
-          phaseRef.current = 'waiting';
-          setWaitStartTime(now);
-          setPhase('waiting');
-          setCountdownSeconds(MAXBET_WAITING_SEC);
-          setCrashedMultiplier(1.0);
-          setFlightCrashedSec(0);
+          phaseRef.current = 'betting';
+          setPhase('betting');
+          setCountdownMs(WAITING_DURATION_MS);
+          setLiveMult(1.0);
+          setFlightProgressMs(0);
+          setSlotBets([null, null]);
+
+          const nextSim = buildSimulatedBets(nextRound, 'betting', 1.0, nextCp);
+          setSimBets(nextSim.rows);
+          setSimStats({ count: nextSim.totalBetsCount, basePool: nextSim.baseTotalPool });
+
           syncCrashLiveRtdb({
             roundNumber: nextRound,
-            phase: 'waiting',
-            crashPoint: crashPointRef.current,
-            countdownSeconds: MAXBET_WAITING_SEC,
+            phase: 'betting',
+            crashPoint: nextCp,
+            countdownSeconds: Math.ceil(WAITING_DURATION_MS / 1000),
             startedAt: roundStartedAtRef.current,
           });
         }
@@ -724,394 +875,446 @@ export const CrashPage: React.FC = () => {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [promoteSlotsForNextRound, settleCashout, triggerCrashState]);
+  }, [cashOutSlot]);
 
-  const handleChangeInput = (slotId: BetSlotId, value: string) => {
-    let sanitized = value.replace(/[^0-9.]/g, '');
-    if (/^0[0-9]/.test(sanitized)) {
-      sanitized = sanitized.replace(/^0+/, '') || '0';
-    }
-    setSlots((prev) => {
-      const next: BetSlotsTuple = [prev[0], prev[1], prev[2]];
-      next[slotId] = { ...next[slotId], inputValue: sanitized };
-      return next;
-    });
-  };
-
-  const handlePickPreset = (slotId: BetSlotId, amount: number) => {
-    setSlots((prev) => {
-      const next: BetSlotsTuple = [prev[0], prev[1], prev[2]];
-      const currentVal = Number.parseFloat(next[slotId].inputValue);
-      const safeCurrent = Number.isFinite(currentVal) && currentVal > 0 ? currentVal : 0;
-      const sum = Math.round((safeCurrent + amount) * 100) / 100;
-      next[slotId] = { ...next[slotId], inputValue: String(sum) };
-      return next;
-    });
-  };
-
-  const handleClearInput = (slotId: BetSlotId) => {
-    setSlots((prev) => {
-      const next: BetSlotsTuple = [prev[0], prev[1], prev[2]];
-      next[slotId] = { ...next[slotId], inputValue: '0' };
-      return next;
-    });
-  };
-
-  const handleAction = (slotId: BetSlotId) => {
-    const slot = slots[slotId];
-    const currPhase = phase;
-
-    // 1. Live Cashout during flight
-    if (currPhase === 'flight' && slot.activeBet !== null && slot.activeBet.cashedOutAt === null) {
-      if (pendingCashoutDataRef.current[slotId]) return;
-
-      const elapsedSec = Math.max(0, (performance.now() - phaseStartRef.current) / 1000);
-      const liveMult = floorMultiplier(multiplierAtFlightSec(elapsedSec));
-      if (liveMult < crashPointRef.current && liveMult < MAX_CRASH_POINT) {
-        const snapshotMult = Number(Math.min(MAX_CRASH_POINT, Math.max(1.0, liveMult)).toFixed(2));
-        const snapshotRound = roundNumberRef.current;
-
-        setPendingCashouts((prev) => {
-          const next: [boolean, boolean, boolean] = [prev[0], prev[1], prev[2]];
-          next[slotId] = true;
-          return next;
-        });
-
-        const timerId = window.setTimeout(() => {
-          const locked = pendingCashoutDataRef.current[slotId];
-          pendingCashoutDataRef.current[slotId] = null;
-          setPendingCashouts((prev) => {
-            const next: [boolean, boolean, boolean] = [prev[0], prev[1], prev[2]];
-            next[slotId] = false;
-            return next;
-          });
-          if (locked && roundNumberRef.current === locked.roundId) {
-            settleCashout(slotId, locked.mult);
-          }
-        }, 420);
-
-        pendingCashoutDataRef.current[slotId] = {
-          mult: snapshotMult,
-          roundId: snapshotRound,
-          timerId,
-        };
+  const handlePlaceSlotBet = useCallback(
+    (slotIdx: 0 | 1, amount: number, autoCashout: number | null): boolean => {
+      if (phaseRef.current !== 'betting') return false;
+      if (slotBetsRef.current[slotIdx] !== null) return false;
+      if (amount > balance || amount < minBet || amount > maxBet) {
+        toast.error('الرصيد غير كافٍ أو قيمة الرهان غير صالحة');
+        return false;
       }
-      return;
-    }
 
-    if ((currPhase === 'waiting' && slot.activeBet !== null) || slot.queuedBet !== null) {
-      return;
-    }
-
-    // 2. Enforce platform zero-balance & bet limits
-    if (balance <= 0) {
-      const msg = `رصيدك صفر! يرجى الإيداع أولاً (أقل إيداع ${settings.minDeposit} ج.م)`;
-      showNotice('error', 'رصيدك صفر! يرجى الإيداع أولاً');
-      toast.error(msg);
-      return;
-    }
-
-    const stake = Number.parseFloat(slot.inputValue);
-    if (Number.isNaN(stake) || stake < minBet || stake > maxBet) {
-      showNotice('error', `الرهان من ${minBet} إلى ${maxBet} EGP`);
-      return;
-    }
-    if (stake > balance) {
-      showNotice('error', 'الرصيد غير كافٍ — يرجى الإيداع أولاً');
-      return;
-    }
-
-    const roundedStake = Number(stake.toFixed(2));
-    adjustBalance(-roundedStake);
-    playClickSound();
-
-    if (currPhase === 'waiting') {
-      setSlots((prev) => {
-        const next: BetSlotsTuple = [prev[0], prev[1], prev[2]];
-        next[slotId] = {
-          ...next[slotId],
-          activeBet: { stake: roundedStake, cashedOutAt: null, payout: 0 },
+      const rounded = Number(amount.toFixed(2));
+      adjustBalance(-rounded);
+      playClickSound();
+      setSlotBets((prev) => {
+        const next: [SlotActiveBet | null, SlotActiveBet | null] = [prev[0], prev[1]];
+        next[slotIdx] = {
+          stake: rounded,
+          autoCashout,
+          cashedOutAt: null,
+          winAmount: 0,
         };
         return next;
       });
-      showNotice('success', 'تم قبول الرهان!');
-    } else {
-      setSlots((prev) => {
-        const next: BetSlotsTuple = [prev[0], prev[1], prev[2]];
-        next[slotId] = { ...next[slotId], queuedBet: roundedStake };
-        return next;
-      });
-      showNotice('success', 'تم الرهان في الجولة القادمة');
+      return true;
+    },
+    [adjustBalance, balance, maxBet, minBet, toast]
+  );
+
+  // Trajectory curve geometry matching eg1xbet.lovable.app
+  const normProgress = phase === 'betting' ? 0 : Math.max(0, Math.min(1, flightProgressMs / 6500));
+  const curveX = (p: number) => 6 + p * 76;
+  const curveY = (p: number) => 92 - 76 * Math.pow(p, 1.85);
+  const planeX = curveX(normProgress);
+  const planeY = curveY(normProgress);
+
+  const linePathD = (() => {
+    let d = `M ${curveX(0).toFixed(2)} ${curveY(0).toFixed(2)}`;
+    for (let i = 1; i <= 40; i++) {
+      const t = (normProgress * i) / 40;
+      d += ` L ${curveX(t).toFixed(2)} ${curveY(t).toFixed(2)}`;
     }
-  };
+    return d;
+  })();
+  const areaPathD = `${linePathD} L ${planeX.toFixed(2)} 92 L ${curveX(0).toFixed(2)} 92 Z`;
 
-  const handleSaveAutoPlay = (slotId: BetSlotId, config: AutoPlayConfig) => {
-    if (balance <= 0) {
-      showNotice('error', 'رصيدك صفر! يرجى الإيداع أولاً');
-      return;
-    }
-    const slot = slots[slotId];
-    const shouldPlaceNow =
-      phase === 'waiting' && slot.activeBet === null && balance >= config.baseStake;
+  const countdownSec = Math.max(1, Math.ceil(countdownMs / 1000));
+  const displayMult = phase === 'crashed' ? crashedMultiplier : Math.min(liveMult, crashPoint);
 
-    if (shouldPlaceNow) {
-      adjustBalance(-config.baseStake);
-      playClickSound();
-    }
-
-    setSlots((prev) => {
-      const next: BetSlotsTuple = [prev[0], prev[1], prev[2]];
-      next[slotId] = {
-        ...next[slotId],
-        inputValue: String(config.baseStake),
-        autoConfig: config,
-        activeBet: shouldPlaceNow
-          ? { stake: config.baseStake, cashedOutAt: null, payout: 0 }
-          : next[slotId].activeBet,
-      };
-      return next;
-    });
-    showNotice('success', `تم تفعيل التشغيل التلقائي عند x${config.autoCashout}`);
-  };
-
-  const handleDisableAutoPlay = (slotId: BetSlotId) => {
-    setSlots((prev) => {
-      const next: BetSlotsTuple = [prev[0], prev[1], prev[2]];
-      next[slotId] = {
-        ...next[slotId],
-        autoConfig: { ...next[slotId].autoConfig, enabled: false },
-      };
-      return next;
-    });
-    showNotice('success', 'تم إيقاف التشغيل التلقائي');
-  };
-
-  const playerLabel = user?.account_number ?? '10000008730';
-  const userLiveRows: LiveBetRow[] = [];
-  slots.forEach((slot) => {
-    if (slot.activeBet) {
-      const isWin = slot.activeBet.cashedOutAt !== null;
+  // User rows + simulated rows for live table & stats
+  const myAccountDigits = user?.account_number || user?.id || '';
+  const myDisplayRows = slotBets
+    .map((b, idx) => {
+      if (!b) return null;
+      const isWin = b.cashedOutAt !== null;
       const isLoss = phase === 'crashed' && !isWin;
-      userLiveRows.push({
-        id: `me-${slot.id}`,
-        username: playerLabel,
-        stake: slot.activeBet.stake,
-        targetCashout: slot.autoConfig.enabled ? slot.autoConfig.autoCashout : 0,
-        cashedOutAt: slot.activeBet.cashedOutAt,
-        payout: slot.activeBet.payout,
+      return {
+        id: `me-${roundNumber}-${idx}`,
         isMe: true,
-        status: isWin ? 'win' : isLoss ? 'loss' : 'active',
-      });
-    }
-  });
+        label: maskAccountLabel(myAccountDigits, 'me'),
+        stake: b.stake,
+        cashedOutAt: b.cashedOutAt,
+        winAmount: b.winAmount,
+        status: isWin ? ('cashed_out' as const) : isLoss ? ('lost' as const) : ('active' as const),
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
 
-  const waitRampSteps = [0.014, 0.022, 0.036, 0.085, 0.145, 0.23, 0.96];
-  const waitStepIdx = Math.max(
-    0,
-    Math.min(waitRampSteps.length - 1, MAXBET_WAITING_SEC - countdownSeconds)
-  );
-  const waitRampRatio = phase === 'waiting' ? waitRampSteps[waitStepIdx] : 1;
+  const allDisplayRows = [
+    ...myDisplayRows,
+    ...simBets.map((r) => ({
+      id: r.id,
+      isMe: false,
+      label: maskAccountLabel(r.userId, r.id),
+      stake: r.stake,
+      cashedOutAt: r.cashedOutAt,
+      winAmount: r.winAmount,
+      status: r.status,
+    })),
+  ];
 
-  const visibleSimRows =
-    phase === 'waiting'
-      ? simulatedRows.slice(
-          0,
-          Math.min(
-            simulatedRows.length,
-            Math.max(2, Math.round(simulatedRows.length * Math.min(1, waitRampRatio * 1.45)))
-          )
-        )
-      : simulatedRows;
+  const myStakeSum = myDisplayRows.reduce((acc, r) => acc + r.stake, 0);
+  const myWinSum = myDisplayRows.reduce((acc, r) => acc + r.winAmount, 0);
+  const simWinSum = simBets.reduce((acc, r) => acc + r.winAmount, 0);
 
-  const combinedRows = [...userLiveRows, ...visibleSimRows];
-
-  const userStakeSum = userLiveRows.reduce((acc, r) => acc + r.stake, 0);
-  const simProfitSum = visibleSimRows.reduce(
-    (acc, r) => acc + (r.cashedOutAt !== null ? r.payout : 0),
-    0
-  );
-  const userProfitSum = userLiveRows.reduce((acc, r) => acc + r.payout, 0);
-
-  const displayBetsCount =
-    Math.max(visibleSimRows.length, Math.round(baseStats.count * waitRampRatio)) +
-    userLiveRows.length;
-  const visibleSimStakeSum = visibleSimRows.reduce((acc, r) => acc + r.stake, 0);
-  const displayTotalPool = Number(
-    (
-      (phase === 'waiting' && waitRampRatio < 0.5
-        ? visibleSimStakeSum
-        : baseStats.pool * waitRampRatio) + userStakeSum
-    ).toFixed(2)
-  );
-  const displayTotalProfit =
-    phase === 'waiting' ? 0 : Number((simProfitSum * 0.55 + userProfitSum).toFixed(2));
-
-  const unreadCount = notifications.filter((n) => !n.read_at).length;
-  const activeAutoSlot = activeSheet?.type === 'auto' ? slots[activeSheet.slotId] : undefined;
+  const totalBetsCount = simStats.count + myDisplayRows.length;
+  const totalPool = Number((simStats.basePool + myStakeSum).toFixed(2));
+  const totalWinPool =
+    phase === 'betting' ? 0 : Number((simWinSum * 0.55 + myWinSum).toFixed(2));
 
   return (
-    <div id="top" className="flex min-h-dvh w-full flex-col bg-[#080d2a] safe-pb">
-      <CrashHeader
-        balance={balance}
-        unreadCount={unreadCount}
-        onOpenDeposit={() => navigate('deposit')}
-        onOpenNotifications={() => {
-          markAllNotificationsRead();
-          setActiveSheet({ type: 'notifications' });
-        }}
-        onBack={() => navigate('lobby')}
-      />
+    <div
+      className="min-h-screen bg-[var(--crash-bg)] text-white pb-8 max-w-md sm:max-w-lg lg:max-w-2xl mx-auto"
+      dir="ltr"
+    >
+      {/* Top Bar */}
+      <div className="flex items-center justify-between px-4 pt-6 pb-4">
+        <button
+          type="button"
+          onClick={() => navigate('lobby')}
+          className="text-white/90"
+          aria-label="رجوع"
+        >
+          <ArrowRight size={28} className="rotate-180" strokeWidth={2.5} />
+        </button>
 
-      <div className="c1x">
-        <main className="recording-shell">
-          <div className="game-canvas" dir="rtl">
-            <div className="game-content">
-              <nav className="game-tabs" aria-label="تبويبات اللعبة">
-                <button
-                  type="button"
-                  className="terms-tab"
-                  onClick={() => setActiveSheet({ type: 'terms' })}
-                >
-                  الأحكام و الشروط
-                </button>
-                <button
-                  type="button"
-                  className="history-tab"
-                  onClick={() => setActiveSheet({ type: 'history' })}
-                >
-                  <i className="ico" aria-hidden="true" style={HISTORY_ICON_STYLE} />
-                  <span>السجل</span>
-                </button>
-              </nav>
+        <div className="flex items-center gap-2 rounded-full bg-[#202235] px-4 py-2">
+          <span className="font-mono text-[14px] font-bold" dir="rtl">
+            ج.م {formatMoney(balance)}
+          </span>
+          <button
+            type="button"
+            onClick={() => navigate('deposit')}
+            className="grid h-5 w-5 place-items-center rounded-full text-[#43e55b]"
+            aria-label="إيداع"
+          >
+            <Plus size={18} strokeWidth={3} />
+          </button>
+        </div>
 
-              <CrashScene
-                phase={phase}
-                countdownSeconds={countdownSeconds}
-                waitStartTime={waitStartTime}
-                flightStartTime={flightStartTime}
-                crashStartTime={crashStartTime}
-                crashedMultiplier={crashedMultiplier}
-                flightCrashedSec={flightCrashedSec}
-                flightGrowthK={FLIGHT_GROWTH_K}
-                resultBanner={resultBanner}
-                betNotice={betNotice}
-                predictedCrashPoint={
-                  showPredictions
-                    ? phase === 'waiting' && settings.crashNextPoint && settings.crashNextPoint >= 1.0
-                      ? Number(Math.min(MAX_CRASH_POINT, settings.crashNextPoint).toFixed(2))
-                      : nextCrashPreview
-                    : null
-                }
-              />
-
-              <div className="bet-stack">
-                {visibleSlotIds.map((slotId) => (
-                  <BetPanel
-                    key={slotId}
-                    slot={slots[slotId]}
-                    phase={phase}
-                    isCashoutPending={pendingCashouts[slotId]}
-                    canClose={slotId === 2}
-                    onClosePanel={() => {
-                      setSlots((prev) => {
-                        const next: BetSlotsTuple = [prev[0], prev[1], prev[2]];
-                        next[2] = {
-                          ...next[2],
-                          autoConfig: { ...next[2].autoConfig, enabled: false },
-                        };
-                        return next;
-                      });
-                      setShowThirdSlot(false);
-                    }}
-                    onChangeInput={handleChangeInput}
-                    onPickPreset={handlePickPreset}
-                    onClearInput={handleClearInput}
-                    onAction={handleAction}
-                    onOpenAuto={(id) => setActiveSheet({ type: 'auto', slotId: id })}
-                  />
-                ))}
-                {!showThirdSlot && (
-                  <button
-                    type="button"
-                    className="add-bet-btn"
-                    onClick={() => setShowThirdSlot(true)}
-                  >
-                    <span>+</span>
-                    <span>إضافة رهان</span>
-                  </button>
-                )}
-              </div>
-
-              <section className="stats-row">
-                <div>
-                  <span>عدد الرهانات</span>
-                  <b>
-                    {displayBetsCount}{' '}
-                    <i className="ico" aria-hidden="true" style={STATS_BETS_ICON_STYLE} />
-                  </b>
-                </div>
-                <div>
-                  <span>مجموع الرهانات</span>
-                  <b>
-                    {displayTotalPool.toFixed(2)}{' '}
-                    <i className="ico" aria-hidden="true" style={STATS_TOTAL_ICON_STYLE} />
-                  </b>
-                  <strong>EGP</strong>
-                </div>
-                <div>
-                  <span>مجموع الربح</span>
-                  <b>
-                    {displayTotalProfit <= 0 ? '0' : displayTotalProfit.toFixed(2)}{' '}
-                    <i className="ico" aria-hidden="true" style={STATS_PROFIT_ICON_STYLE} />
-                  </b>
-                  <strong>EGP</strong>
-                </div>
-              </section>
-
-              <section className="bets-list" aria-label="قائمة الرهانات">
-                <div className="list-head">
-                  <span>اسم المستخدم</span>
-                  <span>الفرص</span>
-                  <span>الرهان</span>
-                  <span>الأرباح</span>
-                </div>
-
-                {combinedRows.map((row) => (
-                  <div
-                    key={row.id}
-                    className={`bet-row ${
-                      row.status === 'win'
-                        ? 'is-win'
-                        : row.status === 'loss'
-                        ? 'is-loss'
-                        : ''
-                    } ${row.isMe ? 'is-me' : ''}`}
-                  >
-                    <span>{row.username}</span>
-                    <span>x{row.cashedOutAt !== null ? row.cashedOutAt.toFixed(2) : '0'}</span>
-                    <span>EGP {Number(row.stake.toFixed(2))}</span>
-                    <span>EGP {row.cashedOutAt !== null ? Number(row.payout.toFixed(2)) : 0}</span>
-                  </div>
-                ))}
-              </section>
-            </div>
-          </div>
-        </main>
+        <SiteLogo
+          name={settings.platformName}
+          lightText
+          className="h-8 w-20 object-contain"
+        />
       </div>
 
-      <CrashModals
-        sheet={activeSheet}
-        onClose={() => setActiveSheet(null)}
-        historyRounds={historyRounds}
-        currentSlotAuto={activeAutoSlot?.autoConfig}
-        currentSlotInput={activeAutoSlot?.inputValue}
-        onSaveAutoPlay={handleSaveAutoPlay}
-        onDisableAutoPlay={handleDisableAutoPlay}
-        balance={balance}
-        minBet={minBet}
-        maxBet={maxBet}
-        notifications={notifications}
-      />
+      {/* Mode Tabs */}
+      <div className="bg-[#1a1c2c] px-2 py-2">
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => setShowHistory(false)}
+            className={`rounded px-3 py-1.5 text-[12px] font-bold uppercase tracking-wider ${
+              showHistory
+                ? 'border border-white/10 bg-[#14162a] text-white/50'
+                : 'border border-[#ff6a00] text-[#ff6a00] bg-transparent'
+            }`}
+          >
+            الشروط والأحكام
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowHistory((prev) => !prev)}
+            className={`flex items-center justify-center gap-2 rounded px-3 py-1.5 text-[12px] font-bold uppercase tracking-wider ${
+              showHistory
+                ? 'bg-gradient-to-r from-[#ff6a00] to-[#ee4d00] text-white shadow-lg shadow-orange-900/20'
+                : 'border border-[#ff6a00] text-[#ff6a00] bg-transparent'
+            }`}
+          >
+            <History size={14} strokeWidth={2.5} />
+            السجل
+          </button>
+        </div>
+      </div>
+
+      {/* Flight Arena & Optional History Strip */}
+      <div className="px-3 mt-2">
+        <div className="relative h-[240px] rounded-lg bg-gradient-to-b from-[#1a1c2c] to-[#14162a] overflow-hidden border border-white/5">
+          {/* Top-right Yellow Crash Point Box */}
+          <div className="absolute right-3 top-3 z-30 w-[172px] rounded-[6px] border border-amber-300/70 bg-amber-300 px-3 py-2 text-right shadow-[0_4px_14px_rgba(0,0,0,0.22)]">
+            <p className="text-[10px] font-bold leading-none text-amber-950/70">
+              {phase === 'crashed' ? 'نتيجة الانفجار المؤكدة' : 'نقطة انفجار الجولة الحالية'}
+            </p>
+            <p className="mt-1 font-mono text-[19px] font-extrabold leading-none text-amber-950">
+              {Number(phase === 'crashed' ? crashedMultiplier : crashPoint).toFixed(2)}x
+            </p>
+          </div>
+
+          {/* SVG Background & Trajectory Curve */}
+          <svg
+            className="absolute inset-0 h-full w-full"
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M0 62 L12 52 L22 60 L34 46 L46 58 L58 48 L70 60 L82 50 L92 58 L100 52 L100 100 L0 100 Z"
+              fill="rgba(255,255,255,0.035)"
+            />
+            <path
+              d="M0 72 L10 64 L20 71 L32 60 L44 70 L56 62 L68 72 L80 64 L90 71 L100 66 L100 100 L0 100 Z"
+              fill="rgba(255,255,255,0.045)"
+            />
+            {[16, 32, 48, 64, 80].map((yPos) => (
+              <line
+                key={yPos}
+                x1="2"
+                x2="100"
+                y1={yPos}
+                y2={yPos}
+                stroke="rgba(255,255,255,0.09)"
+                strokeDasharray="1.2 2"
+                strokeWidth="0.3"
+              />
+            ))}
+            <line
+              x1="3"
+              x2="3"
+              y1="4"
+              y2="92"
+              stroke="rgba(255,255,255,0.18)"
+              strokeWidth="0.4"
+            />
+            <line
+              x1="3"
+              x2="100"
+              y1="92"
+              y2="92"
+              stroke="rgba(255,255,255,0.18)"
+              strokeWidth="0.4"
+            />
+            {[10, 26, 42, 58, 74, 90].map((yDot) => (
+              <circle key={yDot} cx="3" cy={yDot} r="0.7" fill="rgba(255,255,255,0.3)" />
+            ))}
+            {[14, 30, 46, 62, 78, 94].map((xDot) => (
+              <circle key={xDot} cx={xDot} cy="96" r="0.7" fill="rgba(255,255,255,0.25)" />
+            ))}
+
+            {phase !== 'betting' && (
+              <>
+                <path d={areaPathD} fill="rgba(255,204,0,0.08)" stroke="none" />
+                <path
+                  d={linePathD}
+                  fill="none"
+                  stroke="rgba(255,215,0,0.28)"
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d={linePathD}
+                  fill="none"
+                  stroke="#ffcc00"
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </>
+            )}
+          </svg>
+
+          {/* Flying Plane Sprite */}
+          {phase === 'flight' && (
+            <div
+              className="absolute"
+              style={{
+                left: `${planeX}%`,
+                top: `${planeY}%`,
+                transform: 'translate(-50%, -50%)',
+                willChange: 'left, top',
+              }}
+            >
+              <img
+                src={crashPlaneImg}
+                alt="طائرة اللعبة"
+                className="h-12 w-16 object-contain drop-shadow-[0_0_14px_rgba(255,204,0,0.85)]"
+                draggable={false}
+              />
+            </div>
+          )}
+
+          {/* Crash Puff Explosion */}
+          {phase === 'crashed' && (
+            <div
+              key={`puff-${roundNumber}`}
+              className="pointer-events-none absolute"
+              style={{ left: `${planeX}%`, top: `${planeY}%` }}
+            >
+              {PUFF_PARTICLES.map((p, idx) => (
+                <span
+                  key={idx}
+                  className="crash-puff absolute rounded-full blur-[2px]"
+                  style={
+                    {
+                      width: p.s,
+                      height: p.s,
+                      background: p.c,
+                      '--px': `${p.x}px`,
+                      '--py': `${p.y}px`,
+                      animationDelay: `${p.d}ms`,
+                    } as React.CSSProperties
+                  }
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Countdown Radial Spinner during Betting */}
+          {phase === 'betting' && (
+            <div className="absolute right-3 bottom-4 z-20">
+              <CountdownSpinner countdown={countdownSec} isWaiting segmentCount={7} />
+            </div>
+          )}
+
+          {/* Live Multiplier Readout */}
+          {phase !== 'betting' && (
+            <div className="absolute bottom-4 right-4">
+              <div
+                className={`font-mono text-[46px] font-extrabold leading-none tracking-tight ${
+                  phase === 'crashed' ? 'text-red-500' : 'text-white'
+                }`}
+              >
+                {displayMult.toFixed(2)}x
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* History Multipliers Strip */}
+        {showHistory && (
+          <div className="mt-2 flex gap-1.5 overflow-x-auto no-scrollbar pb-1">
+            {historyRounds.length === 0 && (
+              <span className="text-[11px] text-white/50">لا يوجد سجل بعد</span>
+            )}
+            {historyRounds.map((h) => {
+              const m = h.crash_multiplier;
+              return (
+                <div
+                  key={h.id}
+                  className={`shrink-0 rounded-full bg-[#1a1c2c] border border-white/5 px-2.5 py-1 text-[11px] font-bold font-mono ${
+                    m >= 10 ? 'text-[#e4c34b]' : m >= 2 ? 'text-[#43e55b]' : 'text-[#ff6a6a]'
+                  }`}
+                >
+                  {m.toFixed(2)}x
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Dual Bet Controls */}
+      <div className="px-3 mt-3 space-y-2">
+        <BetCard
+          canBet={phase === 'betting' && !slotBets[0]}
+          canCashout={phase === 'flight' && slotBets[0] !== null && slotBets[0].cashedOutAt === null}
+          myBet={slotBets[0]}
+          displayMult={displayMult}
+          minBet={minBet}
+          maxBet={maxBet}
+          balance={balance}
+          minDeposit={minDeposit}
+          onPlace={(amt, ac) => handlePlaceSlotBet(0, amt, ac)}
+          onCashOut={() => cashOutSlot(0, displayMult)}
+          onNotifyError={(msg) => toast.error(msg)}
+        />
+
+        <BetCard
+          canBet={phase === 'betting' && !slotBets[1]}
+          canCashout={phase === 'flight' && slotBets[1] !== null && slotBets[1].cashedOutAt === null}
+          myBet={slotBets[1]}
+          displayMult={displayMult}
+          minBet={minBet}
+          maxBet={maxBet}
+          balance={balance}
+          minDeposit={minDeposit}
+          onPlace={(amt, ac) => handlePlaceSlotBet(1, amt, ac)}
+          onCashOut={() => cashOutSlot(1, displayMult)}
+          onNotifyError={(msg) => toast.error(msg)}
+        />
+      </div>
+
+      {/* Orange Live Stats Strip */}
+      <div className="mt-3 grid grid-cols-3 border-y border-white/20 bg-gradient-to-r from-[#ff6a00] to-[#ee4d00] px-3 py-2 text-center text-white">
+        <div>
+          <div className="text-[9px] font-bold uppercase tracking-tight opacity-80">
+            عدد الرهانات
+          </div>
+          <div className="mt-0.5 flex items-center justify-center gap-1 text-[12px] font-black">
+            <User size={11} strokeWidth={3} />
+            {totalBetsCount}
+          </div>
+        </div>
+
+        <div className="border-x border-white/20">
+          <div className="text-[9px] font-bold uppercase tracking-tight opacity-80">
+            إجمالي الرهانات
+          </div>
+          <div className="mt-0.5 text-[12px] font-black">{formatMoney(totalPool)} ج.م</div>
+        </div>
+
+        <div>
+          <div className="text-[9px] font-bold uppercase tracking-tight opacity-80">
+            إجمالي الأرباح
+          </div>
+          <div className="mt-0.5 text-[12px] font-black">{formatMoney(totalWinPool)} ج.م</div>
+        </div>
+      </div>
+
+      {/* Live Bets Table */}
+      <div className="mt-1">
+        <div className="grid grid-cols-[1.3fr_0.7fr_1fr_1fr] border-b border-white/5 px-3 py-2 text-[9px] font-bold uppercase tracking-wider text-white/40">
+          <div>المستخدم</div>
+          <div className="text-center">المضاعف</div>
+          <div className="text-right">الرهان</div>
+          <div className="text-right">الربح</div>
+        </div>
+
+        <div className="divide-y divide-white/5">
+          {allDisplayRows.length === 0 ? (
+            <div className="py-8 text-center text-sm text-white/35" dir="rtl">
+              لا توجد رهانات في هذه الجولة
+            </div>
+          ) : (
+            allDisplayRows.map((row, idx) => {
+              const multLabel =
+                row.status === 'cashed_out' && row.cashedOutAt
+                  ? `x${Number(row.cashedOutAt).toFixed(2)}`
+                  : 'x0';
+              const multColor =
+                row.status === 'cashed_out'
+                  ? 'text-[#43e55b]'
+                  : row.status === 'lost'
+                    ? 'text-[#ff6a6a]'
+                    : 'text-white/45';
+              const winColor = row.winAmount > 0 ? 'text-[#e4c34b]' : 'text-white/60';
+
+              return (
+                <div
+                  key={row.id}
+                  className={`grid grid-cols-[1.3fr_0.7fr_1fr_1fr] items-center px-3 py-2 text-[11px] font-semibold ${
+                    idx % 2 === 0 ? 'bg-[#1a1c2c]/30' : 'bg-transparent'
+                  } ${row.isMe ? 'ring-1 ring-inset ring-[#ff6a00]/40' : ''}`}
+                >
+                  <div className="truncate font-medium text-white/85">{row.label}</div>
+                  <div className={`text-center font-bold ${multColor}`}>{multLabel}</div>
+                  <div className="text-right font-bold text-white/85">
+                    {formatMoney(row.stake)}
+                  </div>
+                  <div className={`text-right font-bold ${winColor}`}>
+                    {row.winAmount > 0 ? formatMoney(row.winAmount) : '0'}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
     </div>
   );
 };

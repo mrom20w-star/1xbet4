@@ -19,7 +19,6 @@ interface CrashSceneProps {
   resultBanner: SceneResultBanner | null;
   betNotice?: BetNoticeToast | null;
   isFirebaseClosed?: boolean;
-  predictedCrashPoint?: number | null;
 }
 
 // Exact dial & chart geometry from MaxBet reference (viewBox 0 0 1000 356)
@@ -149,7 +148,6 @@ export function CrashScene({
   resultBanner,
   betNotice = null,
   isFirebaseClosed = false,
-  predictedCrashPoint = null,
 }: CrashSceneProps) {
   const sceneRef = useRef<HTMLElement | null>(null);
   const pathRef = useRef<SVGPathElement | null>(null);
@@ -524,13 +522,6 @@ export function CrashScene({
                 }`}
               >
                 {resultBanner.text}
-              </div>
-            )}
-
-            {predictedCrashPoint !== null && predictedCrashPoint !== undefined && phase !== 'crashed' && (
-              <div className="crash-pred-pill" dir="rtl" aria-live="polite">
-                <span>الانفجار عند</span>
-                <strong dir="ltr">x{predictedCrashPoint.toFixed(2)}</strong>
               </div>
             )}
 

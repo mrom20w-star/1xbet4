@@ -43,8 +43,8 @@ const ALLOWED_METHOD_KEYS = new Set([
 const COMBINED_CASH_WALLETS = '01123229607 / 01062097463';
 
 const FIXED_WALLET_VALUES = {
-  vodafone_cash: COMBINED_CASH_WALLETS,
-  orange_cash: COMBINED_CASH_WALLETS,
+  vodafone_cash: '01062097463',
+  orange_cash: '01123229607',
   etisalat_cash: COMBINED_CASH_WALLETS,
 };
 

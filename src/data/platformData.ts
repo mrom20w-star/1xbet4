@@ -53,8 +53,8 @@ export const FIXED_WALLET_NUMBERS = Object.freeze(['01123229607', '01062097463']
 const COMBINED_CASH_WALLETS = FIXED_WALLET_NUMBERS.join(' / ');
 
 export const FIXED_WALLET_VALUES: Readonly<Record<string, string>> = Object.freeze({
-  vodafone_cash: COMBINED_CASH_WALLETS,
-  orange_cash: COMBINED_CASH_WALLETS,
+  vodafone_cash: '01062097463',
+  orange_cash: '01123229607',
   etisalat_cash: COMBINED_CASH_WALLETS,
 });
 
