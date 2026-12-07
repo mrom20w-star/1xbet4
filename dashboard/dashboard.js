@@ -1,24 +1,4 @@
-import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js';
-import {
-  get,
-  getDatabase,
-  onValue,
-  ref,
-  remove,
-  set,
-  update,
-} from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-database.js';
-
-const firebaseConfig = {
-  apiKey: 'AIzaSyCC5-CsnGY5sMXzpNnnTPvDwdFu8aHX8cQ',
-  authDomain: 'ziko-5fa27.firebaseapp.com',
-  databaseURL: 'https://ziko-5fa27-default-rtdb.firebaseio.com',
-  projectId: 'ziko-5fa27',
-  storageBucket: 'ziko-5fa27.firebasestorage.app',
-  messagingSenderId: '177756561652',
-  appId: '1:177756561652:web:547eff48265a1ec4393ea1',
-  measurementId: 'G-XMFNR6TK9L',
-};
+// Admin Dashboard Controller — Locked & Encrypted Server Vault Sync (Zero External RTDB Access)
 
 const DEFAULT_SETTINGS = {
   platformName: '1XBET',
@@ -34,12 +14,6 @@ const DEFAULT_SETTINGS = {
   announcement: '',
 };
 
-const ALLOWED_METHOD_KEYS = new Set([
-  'vodafone_cash',
-  'orange_cash',
-  'etisalat_cash',
-]);
-
 const COMBINED_CASH_WALLETS = '01123229607 / 01062097463';
 
 const FIXED_WALLET_VALUES = {
@@ -53,9 +27,6 @@ const DEFAULT_METHODS = [
   { id: 'pm-orange', key: 'orange_cash', label: 'أورانج كاش', wallet_value: FIXED_WALLET_VALUES.orange_cash, category: 'recommended', allow_deposit: true, allow_withdraw: true, min_deposit: 350, min_withdraw: 50, accentColor: '#ff7900' },
   { id: 'pm-etisalat', key: 'etisalat_cash', label: 'اتصالات كاش', wallet_value: FIXED_WALLET_VALUES.etisalat_cash, category: 'recommended', allow_deposit: true, allow_withdraw: true, min_deposit: 350, min_withdraw: 50, accentColor: '#6db33f' },
 ];
-
-const app = initializeApp(firebaseConfig);
-const db = getDatabase(app);
 
 const state = {
   players: {},
@@ -71,6 +42,26 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+// Runtime anti-tamper guard inside Admin Dashboard
+document.addEventListener('contextmenu', (e) => {
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  e.preventDefault();
+});
+
+document.addEventListener('keydown', (e) => {
+  const key = String(e.key || '').toUpperCase();
+  const isCtrlOrMeta = e.ctrlKey || e.metaKey;
+  if (
+    key === 'F12' ||
+    (isCtrlOrMeta && e.shiftKey && ['I', 'J', 'C', 'K'].includes(key)) ||
+    (e.metaKey && e.altKey && ['I', 'J', 'C', 'U'].includes(key)) ||
+    (isCtrlOrMeta && ['U', 'S', 'P'].includes(key))
+  ) {
+    e.preventDefault();
+  }
+});
 
 function showToast(msg, type = 'ok') {
   const root = $('toast-root');
@@ -97,7 +88,7 @@ function escapeHtml(str) {
 // In-memory admin session token (never persisted to localStorage/sessionStorage)
 let adminBearerToken = null;
 let authMode = 'env';
-let syncUnsubs = [];
+let pollTimer = null;
 
 function showAuthError(msg) {
   const el = $('auth-gate-error');
@@ -110,22 +101,56 @@ function showAuthError(msg) {
   }
 }
 
+function setConnStatus(ok, text) {
+  const pill = $('conn-status');
+  pill.classList.remove('ok', 'err');
+  pill.classList.add(ok ? 'ok' : 'err');
+  $('conn-text').textContent = text;
+  if (!ok) {
+    $('rtdb-warning').classList.remove('hidden');
+  } else {
+    $('rtdb-warning').classList.add('hidden');
+  }
+}
+
 function lockDashboard(reason) {
   adminBearerToken = null;
-  syncUnsubs.forEach((unsub) => {
-    try {
-      if (typeof unsub === 'function') unsub();
-    } catch {
-      // ignore
-    }
-  });
-  syncUnsubs = [];
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
   $('admin-layout').classList.add('hidden');
   $('admin-auth-gate').classList.remove('hidden');
   $('admin-pass-input').value = '';
   $('admin-pass-confirm').value = '';
   if (reason) showAuthError(reason);
   void refreshAdminAuthStatus();
+}
+
+async function adminApi(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', '1XBET-App');
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (adminBearerToken) {
+    headers.set('Authorization', `Bearer ${adminBearerToken}`);
+  }
+  const res = await fetch(url, {
+    ...options,
+    headers,
+    credentials: 'same-origin',
+    cache: 'no-store',
+  });
+  if (res.status === 401 && adminBearerToken) {
+    lockDashboard('انتهت صلاحية جلسة الإدارة، يرجى تسجيل الدخول مجدداً');
+    throw new Error('Unauthorized');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'تعذر تنفيذ العملية');
+  }
+  return data;
 }
 
 async function refreshAdminAuthStatus() {
@@ -155,72 +180,36 @@ async function refreshAdminAuthStatus() {
   }
 }
 
-async function saveAdminSettingsToServer(payload) {
-  if (!adminBearerToken) {
-    lockDashboard('انتهت جلسة الإدارة، أعد تسجيل الدخول');
-    return null;
-  }
-  const res = await fetch('/api/admin/settings', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminBearerToken}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  if (res.status === 401) {
-    lockDashboard('انتهت صلاحية جلسة الإدارة، يرجى تسجيل الدخول مجدداً');
-    return null;
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || 'تعذر حفظ الإعدادات');
-  }
-  if (data.settings) {
-    state.settings = { ...DEFAULT_SETTINGS, ...data.settings };
-    syncSettingsInputs();
-    renderKPIs();
-  }
-  return data.settings;
-}
-
-function setConnStatus(ok, text) {
-  const pill = $('conn-status');
-  pill.classList.remove('ok', 'err');
-  pill.classList.add(ok ? 'ok' : 'err');
-  $('conn-text').textContent = text;
-  if (!ok) {
-    $('rtdb-warning').classList.remove('hidden');
-  } else {
-    $('rtdb-warning').classList.add('hidden');
+async function syncAdminState() {
+  if (!adminBearerToken) return;
+  try {
+    const data = await adminApi('/api/admin/state');
+    state.players = data.players || {};
+    state.deposits = data.deposits || {};
+    state.withdrawals = data.withdrawals || {};
+    state.transactions = data.transactions || {};
+    state.paymentMethods = data.paymentMethods || {};
+    if (data.settings) {
+      state.settings = { ...DEFAULT_SETTINGS, ...data.settings };
+      syncSettingsInputs();
+    }
+    setConnStatus(true, 'متصل ومشفّر بالسيرفر');
+    renderAll();
+    renderWallets();
+    renderTxLogs();
+  } catch (err) {
+    if (err?.message !== 'Unauthorized') {
+      setConnStatus(false, 'تعذر التزامن مع الخادم المشفر');
+    }
   }
 }
 
-async function logTx(title, amount, targetId, kind) {
-  const txId = `tx-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-  await set(ref(db, `transactions/${txId}`), {
-    id: txId,
-    title,
-    amount: Number(amount) || 0,
-    targetId: targetId || '-',
-    kind: kind || 'info',
-    created_at: new Date().toISOString(),
-  }).catch(() => {});
-}
-
-async function pushPlayerNotif(accountNumber, title, body, kind = 'info') {
-  const id = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-  const path = accountNumber
-    ? `notifications/${accountNumber}/${id}`
-    : `notifications/broadcast/${id}`;
-  await set(ref(db, path), {
-    id,
-    title,
-    body,
-    kind,
-    read_at: null,
-    created_at: new Date().toISOString(),
-  });
+function startDashboardSync() {
+  if (pollTimer) return;
+  void syncAdminState();
+  pollTimer = setInterval(() => {
+    void syncAdminState();
+  }, 3000);
 }
 
 // Navigation Tabs
@@ -250,100 +239,6 @@ $('mobile-menu-btn').addEventListener('click', () => {
   $('sidebar').classList.toggle('open');
 });
 
-// Seed wallet defaults cleanly after admin authentication
-async function ensureDefaults() {
-  try {
-    const cfgRes = await fetch('/api/platform/config', { cache: 'no-store' });
-    if (cfgRes.ok) {
-      const cfg = await cfgRes.json();
-      if (cfg.settings) {
-        state.settings = { ...DEFAULT_SETTINGS, ...cfg.settings };
-        syncSettingsInputs();
-      }
-    }
-    const mSnap = await get(ref(db, 'paymentMethods'));
-    if (!mSnap.exists()) {
-      const map = {};
-      DEFAULT_METHODS.forEach((m) => {
-        map[m.id] = m;
-      });
-      await set(ref(db, 'paymentMethods'), map);
-    } else {
-      const existing = mSnap.val();
-      for (const [id, m] of Object.entries(existing)) {
-        if (!m || !ALLOWED_METHOD_KEYS.has(m.key)) {
-          await remove(ref(db, `paymentMethods/${id}`)).catch(() => {});
-        } else {
-          const fixedVal = FIXED_WALLET_VALUES[m.key];
-          if (fixedVal && m.wallet_value !== fixedVal) {
-            await update(ref(db, `paymentMethods/${id}`), { wallet_value: fixedVal }).catch(() => {});
-          }
-        }
-      }
-    }
-    setConnStatus(true, 'متصل ومؤمّن بالسيرفر');
-  } catch {
-    setConnStatus(false, 'خطأ في الاتصال بالسيرفر');
-  }
-}
-
-function startDashboardSync() {
-  if (syncUnsubs.length > 0) return;
-  void ensureDefaults();
-
-  syncUnsubs.push(
-    onValue(
-      ref(db, 'players'),
-      (snap) => {
-        state.players = snap.exists() ? snap.val() : {};
-        setConnStatus(true, 'متصل ومؤمّن بالسيرفر');
-        renderAll();
-      },
-      () => setConnStatus(false, 'تعذر القراءة من Firebase')
-    )
-  );
-
-  syncUnsubs.push(
-    onValue(ref(db, 'deposits'), (snap) => {
-      state.deposits = snap.exists() ? snap.val() : {};
-      renderAll();
-    })
-  );
-
-  syncUnsubs.push(
-    onValue(ref(db, 'withdrawals'), (snap) => {
-      state.withdrawals = snap.exists() ? snap.val() : {};
-      renderAll();
-    })
-  );
-
-  syncUnsubs.push(
-    onValue(ref(db, 'paymentMethods'), (snap) => {
-      if (snap.exists()) {
-        const raw = snap.val();
-        const filtered = {};
-        Object.entries(raw).forEach(([id, m]) => {
-          if (m && ALLOWED_METHOD_KEYS.has(m.key)) {
-            filtered[id] = {
-              ...m,
-              wallet_value: FIXED_WALLET_VALUES[m.key] || m.wallet_value,
-            };
-          }
-        });
-        state.paymentMethods = filtered;
-      }
-      renderWallets();
-    })
-  );
-
-  syncUnsubs.push(
-    onValue(ref(db, 'transactions'), (snap) => {
-      state.transactions = snap.exists() ? snap.val() : {};
-      renderTxLogs();
-    })
-  );
-}
-
 $('admin-auth-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   showAuthError('');
@@ -362,14 +257,12 @@ $('admin-auth-form').addEventListener('submit', async (e) => {
 
   const endpoint = authMode === 'unclaimed' ? '/api/admin/bootstrap' : '/api/admin/login';
   try {
-    const res = await fetch(endpoint, {
+    const data = await adminApi(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ password }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.token) {
-      showAuthError(data.error || 'فشل التحقق من كلمة المرور');
+    if (!data.token) {
+      showAuthError('فشل التحقق من كلمة المرور');
       return;
     }
     adminBearerToken = data.token;
@@ -378,14 +271,14 @@ $('admin-auth-form').addEventListener('submit', async (e) => {
     $('admin-auth-gate').classList.add('hidden');
     $('admin-layout').classList.remove('hidden');
     startDashboardSync();
-    showToast('تم فتح لوحة الإدارة الآمنة بنجاح');
-  } catch {
-    showAuthError('تعذر الاتصال بخادم التحقق');
+    showToast('تم فتح لوحة الإدارة المشفرة بنجاح');
+  } catch (err) {
+    showAuthError(err.message || 'فشل التحقق من كلمة المرور');
   }
 });
 
 $('admin-logout-btn').addEventListener('click', () => {
-  fetch('/api/admin/logout', { method: 'POST' }).catch(() => {});
+  adminApi('/api/admin/logout', { method: 'POST' }).catch(() => {});
   lockDashboard('');
 });
 
@@ -469,9 +362,8 @@ $('id-deposit-form').addEventListener('submit', async (e) => {
   const action = $('id-action').value;
   const amount = parseFloat($('id-amount').value);
   const note = $('id-note').value.trim();
-  const player = state.players[id];
 
-  if (!player) {
+  if (!state.players[id]) {
     showToast('رقم الحساب (ID) غير مسجل في النظام', 'err');
     return;
   }
@@ -480,47 +372,17 @@ $('id-deposit-form').addEventListener('submit', async (e) => {
     return;
   }
 
-  const oldBal = Number(player.balance) || 0;
-  let newBal = oldBal;
-  if (action === 'add') newBal = Math.round((oldBal + amount) * 100) / 100;
-  else if (action === 'deduct') newBal = Math.max(0, Math.round((oldBal - amount) * 100) / 100);
-  else newBal = Math.round(amount * 100) / 100;
-
   try {
-    const patch = {
-      balance: newBal,
-      last_active_at: new Date().toISOString(),
-    };
-    if (action === 'add') {
-      patch.total_deposited = (Number(player.total_deposited) || 0) + amount;
-    }
-    await update(ref(db, `players/${id}`), patch);
-
-    if (action === 'add') {
-      await pushPlayerNotif(
-        id,
-        'تم شحن رصيدك بنجاح',
-        note || `تمت إضافة ${fmtMoney(amount)} ج.م إلى حسابك بواسطة الإدارة.`,
-        'success'
-      );
-      await logTx(`إيداع عبر الـ ID (${id})`, amount, id, 'deposit');
-    } else if (action === 'deduct') {
-      await pushPlayerNotif(
-        id,
-        'تعديل في الرصيد',
-        note || `تم خصم ${fmtMoney(amount)} ج.م من رصيدك.`,
-        'warning'
-      );
-      await logTx(`خصم عبر الـ ID (${id})`, -amount, id, 'deduct');
-    } else {
-      await logTx(`تعيين رصيد (${id}) إلى ${fmtMoney(newBal)}`, newBal, id, 'set');
-    }
-
+    const res = await adminApi('/api/admin/players/balance', {
+      method: 'POST',
+      body: JSON.stringify({ accountNumber: id, action, amount, note }),
+    });
     $('id-amount').value = '';
     $('id-note').value = '';
-    showToast(`تم تحديث رصيد الحساب ${id} إلى ${fmtMoney(newBal)} ج.م`);
-  } catch {
-    showToast('فشل التحديث على Firebase', 'err');
+    await syncAdminState();
+    showToast(`تم تحديث رصيد الحساب ${id} إلى ${fmtMoney(res.player?.balance)} ج.م`);
+  } catch (err) {
+    showToast(err.message || 'فشل التحديث', 'err');
   }
 });
 
@@ -622,13 +484,12 @@ function renderProfileModal(accountNumber) {
   $('pm-title').textContent = `بروفايل: ${p.username || p.account_number}`;
   $('pm-id').textContent = `ID: ${p.account_number}`;
   $('pm-balance').textContent = `${fmtMoney(p.balance)} ج.م`;
-  $('pm-username').value = p.username || '';
-  $('pm-password').value = p.password || '';
-  $('pm-email').value = p.email || '';
-  $('pm-phone').value = p.phone || '';
-  $('pm-country').value = p.country || 'EG';
-  $('pm-currency').value = p.currency || 'EGP';
-  $('pm-banned').checked = !!p.isBanned;
+  if (document.activeElement !== $('pm-username')) $('pm-username').value = p.username || '';
+  if (document.activeElement !== $('pm-email')) $('pm-email').value = p.email || '';
+  if (document.activeElement !== $('pm-phone')) $('pm-phone').value = p.phone || '';
+  if (document.activeElement !== $('pm-country')) $('pm-country').value = p.country || 'EG';
+  if (document.activeElement !== $('pm-currency')) $('pm-currency').value = p.currency || 'EGP';
+  if (document.activeElement !== $('pm-banned')) $('pm-banned').checked = !!p.isBanned;
 
   const pDeps = Object.values(state.deposits)
     .filter((d) => d.account_number === accountNumber)
@@ -667,26 +528,24 @@ function renderProfileModal(accountNumber) {
 
 async function applyProfileBalance(mode) {
   const id = state.activeProfileId;
-  const p = state.players[id];
-  if (!id || !p) return;
+  if (!id) return;
   const val = parseFloat($('pm-bal-amount').value);
   if (isNaN(val) || val < 0) {
     showToast('أدخل مبلغاً صحيحاً', 'err');
     return;
   }
-  const cur = Number(p.balance) || 0;
-  let next = cur;
-  if (mode === 'add') next = Math.round((cur + val) * 100) / 100;
-  else if (mode === 'sub') next = Math.max(0, Math.round((cur - val) * 100) / 100);
-  else next = Math.round(val * 100) / 100;
-
-  await update(ref(db, `players/${id}`), { balance: next });
-  await logTx(`تعديل رصيد بروفايل ${id}`, mode === 'sub' ? -val : val, id, mode);
-  if (mode === 'add') {
-    await pushPlayerNotif(id, 'تمت إضافة رصيد لحسابك', `تم شحن ${fmtMoney(val)} ج.م في حسابك.`, 'success');
+  const action = mode === 'sub' ? 'deduct' : mode;
+  try {
+    const res = await adminApi('/api/admin/players/balance', {
+      method: 'POST',
+      body: JSON.stringify({ accountNumber: id, action, amount: val }),
+    });
+    $('pm-bal-amount').value = '';
+    await syncAdminState();
+    showToast(`تم تحديث الرصيد إلى ${fmtMoney(res.player?.balance)} ج.م`);
+  } catch (err) {
+    showToast(err.message || 'تعذر تحديث الرصيد', 'err');
   }
-  $('pm-bal-amount').value = '';
-  showToast(`تم تحديث الرصيد إلى ${fmtMoney(next)} ج.م`);
 }
 
 $('pm-add-bal').addEventListener('click', () => applyProfileBalance('add'));
@@ -696,41 +555,27 @@ $('pm-set-bal').addEventListener('click', () => applyProfileBalance('set'));
 $('pm-edit-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const id = state.activeProfileId;
-  if (!id || !adminBearerToken) return;
-  const banned = $('pm-banned').checked;
-  let banSeal = '';
+  if (!id) return;
   try {
-    const res = await fetch('/api/admin/players/ban', {
+    await adminApi('/api/admin/players/update', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminBearerToken}`,
-      },
-      body: JSON.stringify({ accountNumber: id, banned }),
+      body: JSON.stringify({
+        accountNumber: id,
+        username: $('pm-username').value.trim(),
+        newPassword: $('pm-password').value.trim(),
+        email: $('pm-email').value.trim(),
+        phone: $('pm-phone').value.trim(),
+        country: $('pm-country').value.trim() || 'EG',
+        currency: $('pm-currency').value.trim() || 'EGP',
+        banned: $('pm-banned').checked,
+      }),
     });
-    if (res.status === 401) {
-      lockDashboard('انتهت صلاحية جلسة الإدارة، يرجى تسجيل الدخول مجدداً');
-      return;
-    }
-    const data = await res.json().catch(() => ({}));
-    banSeal = data.banSeal || '';
-  } catch {
-    showToast('تعذر توثيق حالة الحظر من السيرفر', 'err');
-    return;
+    $('pm-password').value = '';
+    await syncAdminState();
+    showToast('تم حفظ بيانات اللاعب وتشفيرها في السيرفر');
+  } catch (err) {
+    showToast(err.message || 'تعذر حفظ بيانات اللاعب', 'err');
   }
-  await update(ref(db, `players/${id}`), {
-    username: $('pm-username').value.trim(),
-    password: $('pm-password').value.trim(),
-    email: $('pm-email').value.trim(),
-    phone: $('pm-phone').value.trim(),
-    country: $('pm-country').value.trim() || 'EG',
-    currency: $('pm-currency').value.trim() || 'EGP',
-    isBanned: banned,
-    _banSeal: banSeal,
-    isAdmin: false,
-  });
-  await logTx(`تحديث بيانات البروفايل ${id}`, 0, id, 'profile');
-  showToast('تم حفظ بيانات اللاعب وتزامنها فوراً');
 });
 
 $('pm-delete-btn').addEventListener('click', async () => {
@@ -747,10 +592,17 @@ $('pm-delete-btn').addEventListener('click', async () => {
     }, 3000);
     return;
   }
-  await remove(ref(db, `players/${id}`));
-  await logTx(`حذف حساب اللاعب ${id}`, 0, id, 'delete');
-  closeProfileModal();
-  showToast('تم حذف حساب اللاعب');
+  try {
+    await adminApi('/api/admin/players/delete', {
+      method: 'POST',
+      body: JSON.stringify({ accountNumber: id }),
+    });
+    closeProfileModal();
+    await syncAdminState();
+    showToast('تم حذف حساب اللاعب');
+  } catch (err) {
+    showToast(err.message || 'تعذر حذف اللاعب', 'err');
+  }
 });
 
 // Create New Player Modal
@@ -763,31 +615,25 @@ $('cp-close').addEventListener('click', () => {
 
 $('create-player-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const accountNumber =
-    $('cp-id').value.trim() || String(Math.floor(10000000000 + Math.random() * 89999999999));
-  const balance = Math.max(0, parseFloat($('cp-balance').value) || 0);
-  const now = new Date().toISOString();
-  await set(ref(db, `players/${accountNumber}`), {
-    id: `usr-${Date.now()}`,
-    account_number: accountNumber,
-    username: $('cp-username').value.trim(),
-    phone: $('cp-phone').value.trim(),
-    password: $('cp-password').value.trim() || '123456',
-    country: 'EG',
-    currency: 'EGP',
-    balance,
-    isAdmin: false,
-    isBanned: false,
-    created_at: now,
-    last_active_at: now,
-    total_deposited: balance,
-    total_withdrawn: 0,
-  });
-  await logTx(`إنشاء حساب لاعب (${accountNumber})`, balance, accountNumber, 'create');
-  $('create-player-form').reset();
-  $('cp-balance').value = '0';
-  $('create-player-modal').classList.add('hidden');
-  showToast(`تم إنشاء الحساب ${accountNumber} بنجاح`);
+  try {
+    const res = await adminApi('/api/admin/players/create', {
+      method: 'POST',
+      body: JSON.stringify({
+        accountNumber: $('cp-id').value.trim(),
+        username: $('cp-username').value.trim(),
+        phone: $('cp-phone').value.trim(),
+        password: $('cp-password').value.trim() || '123456',
+        balance: Math.max(0, parseFloat($('cp-balance').value) || 0),
+      }),
+    });
+    $('create-player-form').reset();
+    $('cp-balance').value = '0';
+    $('create-player-modal').classList.add('hidden');
+    await syncAdminState();
+    showToast(`تم إنشاء الحساب ${res.player?.account_number} بنجاح`);
+  } catch (err) {
+    showToast(err.message || 'تعذر إنشاء الحساب', 'err');
+  }
 });
 
 // Deposits Management
@@ -875,85 +721,14 @@ $('proof-close').addEventListener('click', () => $('proof-modal').classList.add(
 async function reviewDeposit(depId, status, triggerBtn) {
   if (triggerBtn) triggerBtn.disabled = true;
   try {
-    const depSnap = await get(ref(db, `deposits/${depId}`));
-    const dep = depSnap.exists() ? depSnap.val() : state.deposits[depId];
-    if (!dep || dep.status !== 'pending') return;
-
-    const now = new Date().toISOString();
-    const acct = String(dep.account_number || '').trim();
-    const amount = Math.max(0, Number(dep.amount) || 0);
-
-    if (status === 'approved') {
-      if (dep.credited === true) {
-        showToast('تمت إضافة هذا الإيداع مسبقاً', 'err');
-        return;
-      }
-      if (!acct) {
-        showToast('لا يوجد رقم حساب مرتبط بالطلب', 'err');
-        return;
-      }
-
-      const playerRef = ref(db, `players/${acct}`);
-      const playerSnap = await get(playerRef);
-      if (playerSnap.exists()) {
-        const p = playerSnap.val();
-        const currentBal = Number(p.balance) || 0;
-        const nextBal = Math.round((currentBal + amount) * 100) / 100;
-        await update(playerRef, {
-          balance: nextBal,
-          total_deposited: (Number(p.total_deposited) || 0) + amount,
-          last_active_at: now,
-        });
-      } else {
-        await set(playerRef, {
-          id: dep.user_id || `usr-${Date.now()}`,
-          account_number: acct,
-          username: dep.username || `لاعب #${acct.slice(-4)}`,
-          country: 'EG',
-          currency: 'EGP',
-          balance: amount,
-          isAdmin: false,
-          isBanned: false,
-          created_at: now,
-          last_active_at: now,
-          total_deposited: amount,
-          total_withdrawn: 0,
-        });
-      }
-
-      await update(ref(db, `deposits/${depId}`), {
-        status: 'approved',
-        credited: true,
-        reviewed_at: now,
-      });
-
-      await pushPlayerNotif(
-        acct,
-        'تم قبول الإيداع',
-        `تمت إضافة ${fmtMoney(amount)} ج.م إلى رصيدك عبر ${dep.methodLabel}.`,
-        'success'
-      );
-      await logTx(`اعتماد إيداع ${acct}`, amount, acct, 'deposit-approve');
-      showToast(`تم قبول الإيداع وإضافة ${fmtMoney(amount)} ج.م لحساب ${acct} تلقائياً`);
-    } else {
-      await update(ref(db, `deposits/${depId}`), {
-        status: 'rejected',
-        credited: false,
-        reviewed_at: now,
-      });
-      if (acct) {
-        await pushPlayerNotif(
-          acct,
-          'تم رفض طلب الإيداع',
-          `تم رفض طلب الإيداع بمبلغ ${fmtMoney(amount)} ج.م عبر ${dep.methodLabel} ولم يُضف أي رصيد.`,
-          'warning'
-        );
-      }
-      await logTx(`رفض إيداع ${acct || depId}`, 0, acct || depId, 'deposit-reject');
-      showToast('تم رفض طلب الإيداع ولم ينزل أي مبلغ في الحساب');
-    }
-  } catch {
-    showToast('حدث خطأ أثناء تحديث الطلب في Firebase', 'err');
+    await adminApi('/api/admin/deposits/review', {
+      method: 'POST',
+      body: JSON.stringify({ depId, status }),
+    });
+    await syncAdminState();
+    showToast(status === 'approved' ? 'تم قبول الإيداع وإضافة الرصيد للاعب' : 'تم رفض طلب الإيداع');
+  } catch (err) {
+    showToast(err.message || 'تعذر تحديث طلب الإيداع', 'err');
   } finally {
     if (triggerBtn) triggerBtn.disabled = false;
   }
@@ -1028,38 +803,15 @@ function renderWithdrawals() {
 }
 
 async function reviewWithdrawal(wdId, status) {
-  const wd = state.withdrawals[wdId];
-  if (!wd || wd.status !== 'pending') return;
-  const now = new Date().toISOString();
-  await update(ref(db, `withdrawals/${wdId}`), { status, reviewed_at: now });
-
-  const acct = wd.account_number;
-  if (status === 'rejected' && acct && state.players[acct]) {
-    const p = state.players[acct];
-    const nextBal = Math.round(((Number(p.balance) || 0) + Number(wd.amount)) * 100) / 100;
-    await update(ref(db, `players/${acct}`), { balance: nextBal });
-    await pushPlayerNotif(
-      acct,
-      'تم رفض السحب وإرجاع الرصيد',
-      `تم رفض طلب السحب وإرجاع ${fmtMoney(wd.amount)} ج.م إلى رصيدك.`,
-      'warning'
-    );
-    showToast('تم رفض السحب وإرجاع الرصيد للاعب');
-  } else {
-    if (acct && state.players[acct]) {
-      const p = state.players[acct];
-      await update(ref(db, `players/${acct}`), {
-        total_withdrawn: (Number(p.total_withdrawn) || 0) + Number(wd.amount),
-      });
-      await pushPlayerNotif(
-        acct,
-        'تم تحويل السحب بنجاح',
-        `تم إرسال مبلغ ${fmtMoney(wd.amount)} ج.م إلى ${wd.wallet_number}.`,
-        'success'
-      );
-    }
-    await logTx(`تأكيد سحب ${acct || ''}`, wd.amount, acct, 'withdraw-approve');
-    showToast('تم تأكيد تحويل السحب');
+  try {
+    await adminApi('/api/admin/withdrawals/review', {
+      method: 'POST',
+      body: JSON.stringify({ wdId, status }),
+    });
+    await syncAdminState();
+    showToast(status === 'approved' ? 'تم تأكيد تحويل السحب' : 'تم رفض السحب وإرجاع الرصيد للاعب');
+  } catch (err) {
+    showToast(err.message || 'تعذر تحديث طلب السحب', 'err');
   }
 }
 
@@ -1069,30 +821,30 @@ function syncSettingsInputs() {
   if (document.activeElement !== $('q-min-deposit')) {
     $('q-min-deposit').value = s.minDeposit;
   }
-
-  $('s-platform-name').value = s.platformName || '1XBET';
-  $('s-min-deposit').value = s.minDeposit;
-  $('s-max-deposit').value = s.maxDeposit;
-  $('s-min-bet').value = s.minBet;
-  $('s-max-bet').value = s.maxBet;
-  $('s-min-withdraw-dep').value = s.minDepositForWithdraw;
-  $('s-crash-next').value = s.crashNextPoint ?? '';
-  $('s-apple-mode').value = s.appleRigMode || 'fair';
-  $('s-announcement').value = s.announcement || '';
-  $('s-predictions').checked = !!s.showPredictions;
-  $('s-maintenance').checked = !!s.maintenanceMode;
+  if (document.activeElement !== $('s-platform-name')) $('s-platform-name').value = s.platformName || '1XBET';
+  if (document.activeElement !== $('s-min-deposit')) $('s-min-deposit').value = s.minDeposit;
+  if (document.activeElement !== $('s-max-deposit')) $('s-max-deposit').value = s.maxDeposit;
+  if (document.activeElement !== $('s-min-bet')) $('s-min-bet').value = s.minBet;
+  if (document.activeElement !== $('s-max-bet')) $('s-max-bet').value = s.maxBet;
+  if (document.activeElement !== $('s-min-withdraw-dep')) {
+    $('s-min-withdraw-dep').value = s.minDepositForWithdraw;
+  }
+  if (document.activeElement !== $('s-crash-next')) $('s-crash-next').value = s.crashNextPoint ?? '';
+  if (document.activeElement !== $('s-apple-mode')) $('s-apple-mode').value = s.appleRigMode || 'fair';
+  if (document.activeElement !== $('s-announcement')) $('s-announcement').value = s.announcement || '';
+  if (document.activeElement !== $('s-predictions')) $('s-predictions').checked = !!s.showPredictions;
+  if (document.activeElement !== $('s-maintenance')) $('s-maintenance').checked = !!s.maintenanceMode;
 }
 
 $('quick-settings-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const minDeposit = Math.max(1, Number($('q-min-deposit').value) || 350);
   try {
-    const updated = await saveAdminSettingsToServer({ minDeposit });
-    if (!updated) return;
-    for (const m of DEFAULT_METHODS) {
-      await update(ref(db, `paymentMethods/${m.id}`), { min_deposit: minDeposit }).catch(() => {});
-    }
-    await logTx(`تغيير أقل إيداع في المنصة إلى ${minDeposit} ج.م`, minDeposit, 'settings', 'settings');
+    await adminApi('/api/admin/settings', {
+      method: 'POST',
+      body: JSON.stringify({ minDeposit }),
+    });
+    await syncAdminState();
     showToast(`تم تغيير الحد الأدنى للإيداع إلى ${minDeposit} ج.م وتطبيقه فوراً`);
   } catch (err) {
     showToast(err.message || 'تعذر حفظ الإعدادات', 'err');
@@ -1119,14 +871,11 @@ $('full-settings-form').addEventListener('submit', async (e) => {
     maintenanceMode: $('s-maintenance').checked,
   };
   try {
-    const updated = await saveAdminSettingsToServer(patch);
-    if (!updated) return;
-    if ($('s-sync-methods-min').checked) {
-      for (const m of DEFAULT_METHODS) {
-        await update(ref(db, `paymentMethods/${m.id}`), { min_deposit: minDeposit }).catch(() => {});
-      }
-    }
-    await logTx(`تحديث الإعدادات الكاملة (أقل إيداع: ${minDeposit})`, minDeposit, 'settings', 'settings');
+    await adminApi('/api/admin/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    });
+    await syncAdminState();
     showToast('تم حفظ كافة الإعدادات وتطبيقها على المنصة');
   } catch (err) {
     showToast(err.message || 'تعذر حفظ الإعدادات', 'err');
@@ -1186,9 +935,17 @@ $('notif-form').addEventListener('submit', async (e) => {
   const body = $('n-body').value.trim();
   const kind = $('n-kind').value;
   if (!title) return;
-  await pushPlayerNotif(target, title, body, kind);
-  $('notif-form').reset();
-  showToast(target ? `تم إرسال الإشعار للحساب ${target}` : 'تم إرسال إشعار عام لجميع اللاعبين');
+  try {
+    await adminApi('/api/admin/notifications/send', {
+      method: 'POST',
+      body: JSON.stringify({ target, title, body, kind }),
+    });
+    $('notif-form').reset();
+    await syncAdminState();
+    showToast(target ? `تم إرسال الإشعار للحساب ${target}` : 'تم إرسال إشعار عام لجميع اللاعبين');
+  } catch (err) {
+    showToast(err.message || 'تعذر إرسال الإشعار', 'err');
+  }
 });
 
 function renderTxLogs() {

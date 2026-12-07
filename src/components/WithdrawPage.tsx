@@ -137,10 +137,12 @@ export const WithdrawPage: React.FC = () => {
           canWithdraw={canWithdraw}
           minDeposit={minDepositForWithdraw}
           onClose={() => setSelectedMethod(null)}
-          onSubmit={(amount, walletNumber) => {
-            submitWithdrawal({ method: selectedMethod, amount, walletNumber });
-            setDoneMethod(selectedMethod);
-            setSelectedMethod(null);
+          onSubmit={async (amount, walletNumber) => {
+            const wd = await submitWithdrawal({ method: selectedMethod, amount, walletNumber });
+            if (wd) {
+              setDoneMethod(selectedMethod);
+              setSelectedMethod(null);
+            }
           }}
         />
       )}

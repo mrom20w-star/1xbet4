@@ -121,10 +121,12 @@ export const DepositPage: React.FC = () => {
         <DepositModal
           method={selectedMethod}
           onClose={() => setSelectedMethod(null)}
-          onSubmit={(payload) => {
-            submitDeposit({ method: selectedMethod, ...payload });
-            setDoneMethod(selectedMethod);
-            setSelectedMethod(null);
+          onSubmit={async (payload) => {
+            const dep = await submitDeposit({ method: selectedMethod, ...payload });
+            if (dep) {
+              setDoneMethod(selectedMethod);
+              setSelectedMethod(null);
+            }
           }}
         />
       )}

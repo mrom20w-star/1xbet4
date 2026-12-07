@@ -5,7 +5,7 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
   return {
     plugins: [
       react(),
@@ -98,6 +98,13 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    esbuild:
+      mode === 'production'
+        ? {
+            drop: ['console', 'debugger'],
+            legalComments: 'none',
+          }
+        : undefined,
     build: {
       sourcemap: false,
       minify: 'esbuild' as const,

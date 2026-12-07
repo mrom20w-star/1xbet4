@@ -1,12 +1,54 @@
 // Runtime anti-tamper & inspection guard for the player platform
+import {
+  APPLE_MULTIPLIERS,
+  FIXED_WALLET_NUMBERS,
+  FIXED_WALLET_VALUES,
+  PAYMENT_METHODS,
+} from '../data/platformData';
+import { unsealVault } from './secureVault';
 
 let initialized = false;
+const LEGACY_KEYS = ['ziko_5fa27_platform_state_v1'];
+const PREFS_KEY = 'zk5f27_ui_prefs_v3';
 
 export function initAntiTamper(): void {
   if (initialized || typeof window === 'undefined' || typeof document === 'undefined') {
     return;
   }
   initialized = true;
+
+  // Purge any legacy client-side state keys so balances/accounts live strictly on the server
+  try {
+    for (const k of LEGACY_KEYS) {
+      localStorage.removeItem(k);
+    }
+  } catch {
+    // Ignore restricted storage
+  }
+
+  // Re-assert deep freeze on immutable payment & multiplier constants
+  try {
+    Object.freeze(FIXED_WALLET_NUMBERS);
+    Object.freeze(FIXED_WALLET_VALUES);
+    Object.freeze(APPLE_MULTIPLIERS);
+    PAYMENT_METHODS.forEach((m) => Object.freeze(m));
+    Object.freeze(PAYMENT_METHODS);
+  } catch {
+    // Already frozen
+  }
+
+  // Detect and wipe tampered client storage values
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === PREFS_KEY && ev.newValue) {
+      if (!unsealVault(ev.newValue)) {
+        try {
+          localStorage.removeItem(PREFS_KEY);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
 
   // Block context menu outside form inputs
   document.addEventListener(
@@ -24,7 +66,7 @@ export function initAntiTamper(): void {
   document.addEventListener(
     'keydown',
     (e) => {
-      const key = e.key.toUpperCase();
+      const key = String(e.key || '').toUpperCase();
       const isCtrlOrMeta = e.ctrlKey || e.metaKey;
 
       if (key === 'F12') {

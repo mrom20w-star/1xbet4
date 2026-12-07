@@ -144,31 +144,47 @@ export const AuthPage: React.FC = () => {
   const inputClass =
     'w-full bg-transparent border-b border-input focus:border-primary outline-none py-2 text-base';
 
-  function handleOneClickSubmit() {
+  const [submitting, setSubmitting] = useState(false);
+
+  async function handleOneClickSubmit() {
+    if (submitting) return;
     if (!agreed) {
       toast.error('يجب الموافقة على الشروط والأحكام');
       return;
     }
-    const res = registerOneClick({
-      country,
-      currency,
-      bonusType,
-      promoCode,
-    });
-    setGeneratedCreds({ id: res.accountNumber, password: res.password });
-    toast.success('تم إنشاء الحساب بنجاح');
+    setSubmitting(true);
+    try {
+      const res = await registerOneClick({
+        country,
+        currency,
+        bonusType,
+        promoCode,
+      });
+      if (res) {
+        setGeneratedCreds({ id: res.accountNumber, password: res.password });
+        toast.success('تم إنشاء الحساب بنجاح');
+      }
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   async function handleFormSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     if (mode === 'login') {
-      if (!identifier.trim()) {
-        toast.error('أدخل البريد الإلكتروني أو رقم الحساب');
+      if (!identifier.trim() || !password) {
+        toast.error('أدخل رقم الحساب أو البريد وكلمة المرور');
         return;
       }
-      const ok = await loginWithCredentials(identifier.trim());
-      if (ok) {
-        toast.success('تم تسجيل الدخول بنجاح');
+      setSubmitting(true);
+      try {
+        const ok = await loginWithCredentials(identifier.trim(), password);
+        if (ok) {
+          toast.success('تم تسجيل الدخول بنجاح');
+        }
+      } finally {
+        setSubmitting(false);
       }
       return;
     }
@@ -181,30 +197,40 @@ export const AuthPage: React.FC = () => {
         toast.error('يرجى استكمال البيانات (كلمة المرور 6 أحرف على الأقل)');
         return;
       }
-      registerEmailOrPhone({
-        mode: 'email',
-        username: username.trim(),
-        emailOrPhone: email.trim(),
-        password,
-        country,
-        currency,
-      });
-      toast.success('تم إنشاء الحساب بنجاح');
+      setSubmitting(true);
+      try {
+        const ok = await registerEmailOrPhone({
+          mode: 'email',
+          username: username.trim(),
+          emailOrPhone: email.trim(),
+          password,
+          country,
+          currency,
+        });
+        if (ok) toast.success('تم إنشاء الحساب بنجاح');
+      } finally {
+        setSubmitting(false);
+      }
     } else if (mode === 'phone') {
       const digits = phone.replace(/\D/g, '');
       if (digits.length < 8 || password.length < 6) {
         toast.error('تحقق من رقم الهاتف وكلمة المرور');
         return;
       }
-      registerEmailOrPhone({
-        mode: 'phone',
-        username: digits,
-        emailOrPhone: digits,
-        password,
-        country,
-        currency,
-      });
-      toast.success('تم إنشاء الحساب برقم الهاتف');
+      setSubmitting(true);
+      try {
+        const ok = await registerEmailOrPhone({
+          mode: 'phone',
+          username: digits,
+          emailOrPhone: digits,
+          password,
+          country,
+          currency,
+        });
+        if (ok) toast.success('تم إنشاء الحساب برقم الهاتف');
+      } finally {
+        setSubmitting(false);
+      }
     }
   }
 

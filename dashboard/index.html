@@ -98,7 +98,7 @@
           <button type="button" id="admin-logout-btn" class="btn btn-danger btn-sm btn-block" style="margin-top:0.55rem;">
             قفل اللوحة / تسجيل الخروج
           </button>
-          <small class="project-tag" dir="ltr">ziko-5fa27</small>
+          <small class="project-tag" dir="ltr">AES-256 Vault</small>
         </div>
       </aside>
 
@@ -109,7 +109,7 @@
           </button>
           <div class="topbar-title">
             <h1 id="page-title">نظرة عامة وشحن عبر الآي دي</h1>
-            <p class="topbar-sub">تزامن لحظي مباشر مع التطبيق والموقع</p>
+            <p class="topbar-sub">تزامن لحظي ومشفّر مع الخادم الرئيسي</p>
           </div>
           <div class="topbar-actions">
             <button type="button" class="btn btn-primary" id="open-create-player-btn">
@@ -119,7 +119,7 @@
         </header>
 
         <div id="rtdb-warning" class="alert-banner hidden">
-          تعذر الكتابة أو القراءة من Firebase Realtime Database — تأكد من تفعيل Realtime Database وضبط القواعد في مشروع <b>ziko-5fa27</b>.
+          تعذر الاتصال بالخادم المشفر — يرجى التحقق من حالة الخادم أو إعادة تسجيل الدخول.
         </div>
 
         <!-- TAB: OVERVIEW & DEPOSIT BY ID -->
@@ -478,8 +478,8 @@
                 <input id="pm-username" type="text" />
               </label>
               <label class="field">
-                <span>كلمة المرور</span>
-                <input id="pm-password" type="text" dir="ltr" />
+                <span>تعيين كلمة مرور جديدة (اختياري)</span>
+                <input id="pm-password" type="password" placeholder="اتركه فارغاً للإبقاء على الحالية" dir="ltr" />
               </label>
             </div>
             <div class="field-row">
